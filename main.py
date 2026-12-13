@@ -268,6 +268,31 @@ class DynamicsGenerator:
                 processed_text += part
         return f"{processed_text.strip()} [scale=1][pitch=0]"
 
+def _synth_config(settings):
+    """Piper's settings as Piper takes them, read from where they are written.
+
+    Every synthesis path read settings["stream_audio"]["piper"], a key the
+    settings file never has (a host writes its `stream_audio` block as the
+    file itself, so `piper` is at the top), and set `noise_w`, a name Piper
+    does not have (`noise_w_scale`). So speed, noise and noise width never
+    applied: every voice played at Piper's defaults whatever its host
+    configured (found 2026-12-13). Settings and models belong to each host
+    (they are not in this repo); this reads whatever the host gave.
+    `volume` is Piper's own gain, 1.0 unchanged.
+    """
+    piper_settings = (settings or {}).get('piper') \
+        or (settings or {}).get('stream_audio', {}).get('piper', {}) or {}
+    config = SynthesisConfig()
+    speed = piper_settings.get('speed', 1.0)
+    if speed and speed > 0:
+        config.length_scale = 1.0 / speed
+    config.noise_scale = piper_settings.get('noise_scale', 0.667)
+    config.noise_w_scale = piper_settings.get('noise_w', 0.8)
+    if piper_settings.get('volume') is not None:
+        config.volume = float(piper_settings['volume'])
+    return config
+
+
 class SpeechQueue:
     """
     Manages pre-buffering of TTS+RVC audio for seamless playback.
@@ -488,13 +513,7 @@ class SpeechQueue:
         Process a single sentence and store audio chunks in its buffer.
         Multiple workers can process different sentences in parallel.
         """
-        synth_config = SynthesisConfig()
-        piper_settings = self.voice.settings.get('stream_audio', {}).get('piper', {})
-        speed = piper_settings.get('speed', 1.0)
-        if speed > 0:
-            synth_config.length_scale = 1.0 / speed
-        synth_config.noise_scale = piper_settings.get('noise_scale', 0.667)
-        synth_config.noise_w = piper_settings.get('noise_w', 0.8)
+        synth_config = _synth_config(self.voice.settings)
         
         chunk_buffer = []
         buffer_len = 0
@@ -656,13 +675,7 @@ class SpeechQueue:
         """Fast synthesis path with RVC - returns audio buffer."""
         sample_rate = self.voice.voice.config.sample_rate
         
-        synth_config = SynthesisConfig()
-        piper_settings = self.voice.settings.get('stream_audio', {}).get('piper', {})
-        speed = piper_settings.get('speed', 1.0)
-        if speed > 0:
-            synth_config.length_scale = 1.0 / speed
-        synth_config.noise_scale = piper_settings.get('noise_scale', 0.667)
-        synth_config.noise_w = piper_settings.get('noise_w', 0.8)
+        synth_config = _synth_config(self.voice.settings)
         
         # Collect all chunks
         chunk_buffer = []
@@ -698,14 +711,7 @@ class SpeechQueue:
         
         sample_rate = self.voice.voice.config.sample_rate
         channels = 1
-        synth_config = SynthesisConfig()
-        
-        piper_settings = self.voice.settings.get('stream_audio', {}).get('piper', {})
-        speed = piper_settings.get('speed', 1.0)
-        if speed > 0:
-            synth_config.length_scale = 1.0 / speed
-        synth_config.noise_scale = piper_settings.get('noise_scale', 0.667)
-        synth_config.noise_w = piper_settings.get('noise_w', 0.8)
+        synth_config = _synth_config(self.voice.settings)
         
         current_pitch_semitones = 0
         all_audio_data = []
@@ -1045,15 +1051,7 @@ class Voice:
         player.start()
 
         try:
-            synth_config = SynthesisConfig()
-
-            # Apply Piper settings from config
-            piper_settings = self.settings.get('stream_audio', {}).get('piper', {})
-            speed = piper_settings.get('speed', 1.0)
-            if speed > 0:
-                synth_config.length_scale = 1.0 / speed
-            synth_config.noise_scale = piper_settings.get('noise_scale', 0.667)
-            synth_config.noise_w = piper_settings.get('noise_w', 0.8)
+            synth_config = _synth_config(self.settings)
 
             self._say("[cyan]DEBUG: Starting Piper synthesis loop...[/cyan]")
             chunk_count = 0
@@ -1169,15 +1167,7 @@ class Voice:
         parts = [p for p in re.split(tag_regex, processed_text) if p]
         
         sample_rate, channels = self.voice.config.sample_rate, 1
-        synth_config = SynthesisConfig()
-        
-        # Apply Piper settings from config
-        piper_settings = self.settings.get('stream_audio', {}).get('piper', {})
-        speed = piper_settings.get('speed', 1.0)
-        if speed > 0:
-            synth_config.length_scale = 1.0 / speed
-        synth_config.noise_scale = piper_settings.get('noise_scale', 0.667)
-        synth_config.noise_w = piper_settings.get('noise_w', 0.8)
+        synth_config = _synth_config(self.settings)
 
         current_pitch_semitones = 0
         all_audio_data = []
