@@ -4,6 +4,7 @@
 # Part of StreamAudio, created and maintained by D-Net Lab.
 # Attribution is required on redistribution; the D-Net Lab name is not
 # licensed by Apache-2.0 (see TRADEMARKS.md).
+import copy
 import sys
 import time
 import sounddevice as sd
@@ -777,7 +778,11 @@ class Voice:
     def __init__(self, settings_path="settings.json", headless=False):
         self.console = Console()
         self.headless = headless
-        self.settings = DEFAULT_SETTINGS.copy()
+        # A DEEP copy. A shallow one shared the nested `piper` and `dynamics`
+        # dicts between every Voice in a process, and _update_settings writes
+        # into them in place: the second voice loaded (a talk-room guest)
+        # rewrote the first one's speed and noise for good (2026-12-13).
+        self.settings = copy.deepcopy(DEFAULT_SETTINGS)
         if os.path.exists(settings_path):
             try:
                 with open(settings_path, 'r') as f:
