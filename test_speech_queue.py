@@ -166,7 +166,8 @@ class TheQueue(unittest.TestCase):
         q.stop()
 
     def test_a_slow_machine_waits_first_and_does_not_stutter(self):
-        q, _ = make(1.3)
+        q, voice = make(1.3)
+        voice._pace = 1.3       # it has spoken before, so it knows its own speed
         q.enqueue("1 8.0")
         q.enqueue("2 8.0")
         q.enqueue("3 8.0")

@@ -144,44 +144,48 @@ IDLE_STREAM_SECONDS = 20.0
 # piece is converted with a little of the speech on both sides of it, which is
 # then trimmed, so the converter never hears a word begin out of nowhere.
 #
-# Shortest and longest, in seconds. Small while someone is waiting, and each one
-# short enough to be made while the ones before it play; the last size repeats.
-PIECES = ((0.7, 1.2), (0.7, 1.2), (1.2, 2.0), (1.6, 3.0))
-CONTEXT_BEFORE = 0.3
-CONTEXT_AFTER = 0.1             # also covers the ~25ms the model drops at its end
+# How large the pieces are follows from how fast this computer converts. Slower
+# than she speaks, the first piece has to be long enough that the rest keeps up;
+# faster, it can be short. Nothing is held back once it is made.
+SHORTEST_PIECE = 0.7
+LONGEST_PIECE = 3.0
+CONTEXT_BEFORE = 0.2
+CONTEXT_AFTER = 0.06            # covers the ~25ms the model drops, and the fade
 JOIN_FADE = 0.02
 
 
-def _cut_at_quiet(audio, rate):
-    """Split one sentence into (start, end) pieces at its quietest points."""
+def _next_piece(ahead, pace):
+    """Seconds of speech that can be made while `ahead` seconds are playing."""
+    fits = ahead / (pace * 1.1) - CONTEXT_BEFORE - CONTEXT_AFTER
+    return min(LONGEST_PIECE, max(SHORTEST_PIECE, fits))
+
+
+def _first_piece(total, pace):
+    """The shortest first piece the rest of the sentence can keep up with."""
+    first = 1.0
+    while first < total:
+        ahead, left = first, total - first
+        while left > 0:
+            size = min(left, _next_piece(ahead, pace))
+            work = (size + CONTEXT_BEFORE + CONTEXT_AFTER) * pace
+            if work > ahead:
+                break
+            ahead, left = ahead - work + size, left - size
+        if left <= 0:
+            return first
+        first += 0.2
+    return total
+
+
+def _quiet_cut(audio, rate, start, low, high):
+    """The quietest point between `low` and `high` seconds after `start`."""
+    if len(audio) - start <= int(rate * (high + 0.4)):
+        return len(audio)
+    low, high = start + int(rate * low), start + int(rate * high)
     win = max(1, int(rate * 0.02))
-    level = np.convolve(np.abs(audio.astype(np.float32)), np.ones(win) / win, "same")
-    cuts, start = [], 0
-    while True:
-        low, high = (int(rate * s) for s in PIECES[min(len(cuts), len(PIECES) - 1)])
-        if len(audio) - start <= high + int(rate * 0.4):
-            cuts.append((start, len(audio)))
-            return cuts
-        end = start + low + int(np.argmin(level[start + low:start + high]))
-        cuts.append((start, end))
-        start = end
-
-
-def _can_start(held, left, pace):
-    """Will the sound keep going if it starts now?
-
-    `held` is the seconds ready to play, `left` the seconds of each piece still to
-    convert, `pace` the seconds of work each second converted takes. A busy computer
-    converts slower than she speaks; then the wait belongs before the sentence,
-    never in the middle of a word.
-    """
-    ready, work = held, 0.0
-    for seconds in left:
-        work += (seconds + CONTEXT_BEFORE + CONTEXT_AFTER) * pace * 1.1
-        if work > ready:
-            return False
-        ready += seconds
-    return True
+    level = np.convolve(np.abs(audio[low:high].astype(np.float32)), np.ones(win) / win, "same")
+    edge = win // 2             # the window is not full there, so it reads too quiet
+    return low + edge + int(np.argmin(level[edge:len(level) - edge]))
 
 
 def _spoken_pieces(voice, text, go_on, say):
@@ -204,15 +208,21 @@ def _spoken_pieces(voice, text, go_on, say):
             yield to_rate(audio, rate, out_rate)
             continue
 
-        cuts = _cut_at_quiet(audio, rate)
-        held, tail, started = [], None, False
-        for n, (start, end) in enumerate(cuts):
+        start, made, tail, began_playing = 0, 0.0, None, None
+        while start < len(audio):
             if not go_on():
                 return
+            if began_playing is None:
+                # Never shorter than planned: the rest is counting on it.
+                size = _first_piece(len(audio) / rate, voice._pace)
+                end = _quiet_cut(audio, rate, start, size, size + 0.4)
+            else:
+                size = _next_piece(made - (time.perf_counter() - began_playing), voice._pace)
+                end = _quiet_cut(audio, rate, start, max(0.5, size - 0.4), size)
             last = end == len(audio)
             lead = max(0, start - int(rate * CONTEXT_BEFORE))
-            began = time.perf_counter()
             given = audio[lead:end + int(rate * CONTEXT_AFTER)]
+            began = time.perf_counter()
             sound = voice._convert(given, say)
             pace = (time.perf_counter() - began) / (len(given) / rate)
             # Slower counts at once, faster is believed gradually: the cost of
@@ -227,14 +237,11 @@ def _spoken_pieces(voice, text, go_on, say):
                 sound[:fade] = np.rint(tail * (1 - ramp) + sound[:fade] * ramp)
             if not last:
                 sound, tail = sound[:-fade], sound[-fade:].astype(np.float32)
-            held.append(sound)
-
-            started = started or last or _can_start(
-                sum(len(s) for s in held) / out_rate,
-                [(e - s) / rate for s, e in cuts[n + 1:]], voice._pace)
-            if started:
-                yield np.concatenate(held)
-                held = []
+            if began_playing is None:
+                began_playing = time.perf_counter()
+            made += len(sound) / out_rate
+            start = end
+            yield sound
 
 
 # --- CORE CLASSES ---
