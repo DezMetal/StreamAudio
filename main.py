@@ -42,6 +42,10 @@ if getattr(sys, 'frozen', False):
 else:
     app_dir = script_dir
 
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+from rvc_inference import RVC_ONNX_RATE, to_rate
+
 # --- HELPER FUNCTIONS ---
 def _update_settings(original, update):
     for key, value in update.items():
@@ -128,67 +132,109 @@ if "rvc" in DEFAULT_SETTINGS and DEFAULT_SETTINGS["rvc"].get("index_path"):
 # watching for silence.
 IDLE_STREAM_SECONDS = 20.0
 
-# How much speech to accumulate before running a conversion pass.
+# How a sentence is cut up for the voice converter.
 #
-# Piper yields ONE CHUNK PER SENTENCE, and the target is only tested after a
-# whole chunk has arrived, so this can never make the leading audio shorter
-# than the first sentence. What it does is decide how many SENTENCES are held
-# before anything is converted: at 1.5s a short opening sentence waited for the
-# second, and sometimes the third, before a sound came out. The leading target
-# is therefore small enough to always flush on the first sentence, and grows
-# back to the efficient size once audio is flowing, because from then on
-# conversion is racing playback rather than the listener.
+# Piper hands over a whole sentence at once, quickly (7s of speech in 0.4s).
+# Converting is the slow part, between half and all of the time the speech itself
+# lasts, and it was done on the whole sentence before any of it was played. After
+# a short opening line that was heard as silence: "Exactly.", then five seconds
+# of nothing (measured 2026-12-19, tools/queue_timing.py).
 #
-# Sub-sentence streaming would need piper to yield mid-sentence, which it does
-# not; nothing here can start her talking before her first sentence exists.
+# So a sentence is converted in pieces, each cut at its quietest point. Each
+# piece is converted with a little of the speech on both sides of it, which is
+# then trimmed, so the converter never hears a word begin out of nowhere.
 #
-# Module level because there were two copies of these numbers and the chunking
-# that reads them, one of which (SpeechQueue) nothing in the lab plays through.
-FIRST_CHUNK_SECONDS = 0.35
-FULL_CHUNK_SECONDS = 1.5
-OVERLAP_SECONDS = 0.3
+# Shortest and longest, in seconds. Small while someone is waiting, and each one
+# short enough to be made while the ones before it play; the last size repeats.
+PIECES = ((0.7, 1.2), (0.7, 1.2), (1.2, 2.0), (1.6, 3.0))
+CONTEXT_BEFORE = 0.3
+CONTEXT_AFTER = 0.1             # also covers the ~25ms the model drops at its end
+JOIN_FADE = 0.02
 
 
-def _rvc_pass(converter, raw_chunk, last_context, sample_rate, overlap_len, say):
-    """Convert one chunk through RVC, carrying overlap context across the join.
+def _cut_at_quiet(audio, rate):
+    """Split one sentence into (start, end) pieces at its quietest points."""
+    win = max(1, int(rate * 0.02))
+    level = np.convolve(np.abs(audio.astype(np.float32)), np.ones(win) / win, "same")
+    cuts, start = [], 0
+    while True:
+        low, high = (int(rate * s) for s in PIECES[min(len(cuts), len(PIECES) - 1)])
+        if len(audio) - start <= high + int(rate * 0.4):
+            cuts.append((start, len(audio)))
+            return cuts
+        end = start + low + int(np.argmin(level[start + low:start + high]))
+        cuts.append((start, end))
+        start = end
 
-    One implementation, because there were three -- two copied inside say_fast
-    and one in SpeechQueue -- and a change to the context handling in any of
-    them left the other two as they were.
 
-    Returns the audio to play and the context to carry into the next chunk.
+def _can_start(held, left, pace):
+    """Will the sound keep going if it starts now?
+
+    `held` is the seconds ready to play, `left` the seconds of each piece still to
+    convert, `pace` the seconds of work each second converted takes. A busy computer
+    converts slower than she speaks; then the wait belongs before the sentence,
+    never in the middle of a word.
     """
-    audio_out = raw_chunk
-    if converter is not None:
-        try:
-            if len(last_context) > 0:
-                rvc_input = np.concatenate([last_context, raw_chunk])
-            else:
-                rvc_input = raw_chunk
+    ready, work = held, 0.0
+    for seconds in left:
+        work += (seconds + CONTEXT_BEFORE + CONTEXT_AFTER) * pace * 1.1
+        if work > ready:
+            return False
+        ready += seconds
+    return True
 
-            rvc_output = converter.convert(rvc_input, sample_rate)
 
-            # Reported, never acted on: a quiet conversion is still her voice,
-            # and falling back to the unconverted chunk changes who is speaking
-            # mid-sentence.
-            in_max = int(np.abs(rvc_input).max()) if len(rvc_input) else 0
-            out_max = int(np.abs(rvc_output).max()) if len(rvc_output) else 0
-            ratio = out_max / (in_max + 1e-6)
-            say(f"[cyan]DEBUG: Chunk Amp In={in_max} Out={out_max} Ratio={ratio:.2f}[/cyan]")
-            if out_max < 500 or (in_max > 1000 and ratio < 0.1):
-                say(f"[red]WARNING: RVC Low Output (Max={out_max}). Playing anyway.[/red]")
+def _spoken_pieces(voice, text, go_on, say):
+    """Speak `text` as pieces of sound at `voice.output_rate`, in order.
 
-            trim_len = len(last_context)
-            if 0 < trim_len < len(rvc_output):
-                audio_out = rvc_output[trim_len:]
-            else:
-                audio_out = rvc_output
-        except Exception as e:
-            say(f"[yellow]RVC chunk failed: {e}[/yellow]")
-            audio_out = raw_chunk
+    The one way live speech is made, for SpeechQueue and say_fast alike. `go_on`
+    is asked before each conversion: it may wait for its turn, and False ends it.
+    """
+    rate, out_rate = voice.voice.config.sample_rate, voice.output_rate
+    fade = int(out_rate * JOIN_FADE)
+    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
 
-    new_context = raw_chunk[-overlap_len:] if len(raw_chunk) > overlap_len else raw_chunk
-    return audio_out, new_context
+    for chunk in voice.voice.synthesize(text, _synth_config(voice.settings)):
+        audio = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
+        if not len(audio):
+            continue
+        if not voice.converting:
+            if not go_on():
+                return
+            yield to_rate(audio, rate, out_rate)
+            continue
+
+        cuts = _cut_at_quiet(audio, rate)
+        held, tail, started = [], None, False
+        for n, (start, end) in enumerate(cuts):
+            if not go_on():
+                return
+            last = end == len(audio)
+            lead = max(0, start - int(rate * CONTEXT_BEFORE))
+            began = time.perf_counter()
+            given = audio[lead:end + int(rate * CONTEXT_AFTER)]
+            sound = voice._convert(given, say)
+            pace = (time.perf_counter() - began) / (len(given) / rate)
+            # Slower counts at once, faster is believed gradually: the cost of
+            # being wrong is a hole in the middle of a sentence.
+            voice._pace = max(pace, voice._pace + 0.3 * (pace - voice._pace))
+
+            skip = int((start - lead) * out_rate / rate)
+            want = int(end * out_rate / rate) - int(start * out_rate / rate)
+            sound = sound[skip:] if last else sound[skip:skip + want + fade]
+            if tail is not None and len(sound) >= fade:
+                sound = sound.copy()
+                sound[:fade] = np.rint(tail * (1 - ramp) + sound[:fade] * ramp)
+            if not last:
+                sound, tail = sound[:-fade], sound[-fade:].astype(np.float32)
+            held.append(sound)
+
+            started = started or last or _can_start(
+                sum(len(s) for s in held) / out_rate,
+                [(e - s) / rate for s, e in cuts[n + 1:]], voice._pace)
+            if started:
+                yield np.concatenate(held)
+                held = []
 
 
 # --- CORE CLASSES ---
@@ -306,12 +352,6 @@ class SpeechQueue:
     Key insight: While sentence N is playing, sentences N+1, N+2 are already processing.
     """
 
-    # The chunk sizes live at module level, where say_fast reads the same two
-    # numbers. Kept as class attributes because external callers read them off
-    # the instance.
-    FIRST_CHUNK_SECONDS = FIRST_CHUNK_SECONDS
-    FULL_CHUNK_SECONDS = FULL_CHUNK_SECONDS
-
     def _say(self, text, level=None):
         _say(getattr(self, "console", None), getattr(self, "headless", False), text, level)
 
@@ -334,17 +374,12 @@ class SpeechQueue:
         
         # Control flags
         self._stop_event = threading.Event()
-        self._interrupted = threading.Event()
+        self._interruptions = 0
         self._is_running = False
         
         # Threads
         self._worker_threads = []
         self._playback_thread = None
-        
-        # RVC settings cached
-        self._sample_rate = None
-        self._max_accumulate_len = None
-        self._overlap_len = None
         
     def start(self):
         """Start background processing and playback threads."""
@@ -352,22 +387,10 @@ class SpeechQueue:
             return
             
         self._stop_event.clear()
-        self._interrupted.clear()
         self._is_running = True
-        # Only rewind the counters when nothing is outstanding. enqueue() calls
-        # start() lazily, so resetting unconditionally could hand a fresh
-        # utterance sequence 0 while a stale slot 0 still existed -- playback
-        # would then read the wrong buffer or wait on an already-set event.
-        with self._buffer_lock:
-            if not self.audio_buffers:
-                self._next_sequence = 0
-                self._playback_sequence = 0
-        
-        # Cache audio settings
-        self._sample_rate = self.voice.voice.config.sample_rate
-        self._max_accumulate_len = int(self._sample_rate * self.FULL_CHUNK_SECONDS)
-        self._first_accumulate_len = int(self._sample_rate * self.FIRST_CHUNK_SECONDS)
-        self._overlap_len = int(self._sample_rate * 0.3)
+        # Sequence numbers are never handed out twice. A slot that is gone is how
+        # a worker knows its sentence was dropped, so a reused number would let
+        # an abandoned sentence speak into a new one's place.
         
         # Start multiple worker threads for parallel processing
         for i in range(self.num_workers):
@@ -476,12 +499,15 @@ class SpeechQueue:
             self._say(f"[yellow]SpeechQueue cleared ({dropped} pending)[/yellow]")
 
     def interrupt(self):
-        """Interrupt current speech and clear all queues."""
-        self._interrupted.set()
+        """Interrupt current speech and drop everything waiting.
+
+        What is enqueued AFTER this is spoken, however soon it comes. A flag held
+        up for half a second used to discard that too: the first sentence of her
+        next reply, taken off the queue and never spoken.
+        """
+        self._interruptions += 1
         self.clear()
         self.voice.stop()
-        # Clear the interrupt flag after a moment
-        threading.Timer(0.5, self._interrupted.clear).start()
     
     def is_empty(self):
         """Check if the queue has no pending or playing items."""
@@ -489,176 +515,112 @@ class SpeechQueue:
             has_buffers = bool(self.audio_buffers)
         return self.text_queue.empty() and not has_buffers
     
+    def _wanted(self, seq_id):
+        """Is this sentence still to be spoken? clear() takes its slot away."""
+        with self._buffer_lock:
+            return seq_id in self.audio_buffers and not self._stop_event.is_set()
+
     def _worker_loop(self):
         """Background worker that processes text into audio (parallel-safe)."""
         while not self._stop_event.is_set():
             try:
-                # Get next (sequence_id, text) tuple
-                item = self.text_queue.get(timeout=0.5)
-                
-                if self._interrupted.is_set():
-                    continue
-                
-                seq_id, text = item
-                
-                # Process this sentence and store in its buffer slot
-                self._process_sentence(seq_id, text)
-                        
+                seq_id, text = self.text_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            try:
+                self._process_sentence(seq_id, text)
             except Exception as e:
-                self._say(f"[red]Worker error: {e}[/red]")
-    
-    def _process_sentence(self, seq_id: int, text: str):
-        """
-        Process a single sentence and store audio chunks in its buffer.
-        Multiple workers can process different sentences in parallel.
-        """
-        synth_config = _synth_config(self.voice.settings)
-        
-        chunk_buffer = []
-        buffer_len = 0
-        last_context = np.array([], dtype=np.int16)
-        rvc_enabled = self.voice.rvc_converter is not None and self.voice._rvc_ready
-        # Short first pass so she starts talking; full size thereafter. Only
-        # the leading chunk of the leading sentence is actually keeping anyone
-        # waiting -- after that, conversion is ahead of playback.
-        accumulate_target = (self._first_accumulate_len
-                             if seq_id == self._playback_sequence
-                             else self._max_accumulate_len)
-        
-        # Process TTS chunks and apply RVC incrementally
-        for chunk in self.voice.voice.synthesize(text, synth_config):
-            if self._interrupted.is_set():
-                # Mark as ready even if interrupted, so playback doesn't hang
-                self.audio_ready[seq_id].set()
-                return
-            
-            data = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
-            chunk_buffer.append(data)
-            buffer_len += len(data)
-            
-            # When buffer is large enough, process through RVC and store
-            if buffer_len >= accumulate_target:
-                audio_out, last_context = self._process_buffer_chunk(
-                    chunk_buffer, last_context, rvc_enabled
-                )
-                chunk_buffer = []
-                buffer_len = 0
-                # Past the first pass the listener is no longer waiting on us,
-                # so take the larger, cheaper buffer from here on.
-                accumulate_target = self._max_accumulate_len
-
-                if audio_out is not None and len(audio_out) > 0:
-                    with self._buffer_lock:
-                        if seq_id in self.audio_buffers:
-                            self.audio_buffers[seq_id].append(audio_out)
-                    
-                    # Notify playback thread that new audio is available
-                    with self._playback_ready:
-                        self._playback_ready.notify_all()
-        
-        # Process remaining buffer
-        if chunk_buffer and not self._interrupted.is_set():
-            audio_out, _ = self._process_buffer_chunk(
-                chunk_buffer, last_context, rvc_enabled
-            )
-            if audio_out is not None and len(audio_out) > 0:
+                self._say(f"[red]Worker error, a sentence was not spoken: {e}[/red]")
+            finally:
+                # Whatever happened, this sentence is over. Playback goes strictly
+                # in order, so one left open silences everything behind it.
                 with self._buffer_lock:
-                    if seq_id in self.audio_buffers:
-                        self.audio_buffers[seq_id].append(audio_out)
-        
-        # Mark this sentence as fully processed
-        if seq_id in self.audio_ready:
-            self.audio_ready[seq_id].set()
-        
-        # Notify playback
-        with self._playback_ready:
-            self._playback_ready.notify_all()
-    
-    def _process_buffer_chunk(self, chunk_buffer, last_context, rvc_enabled):
-        """Process a buffer chunk through RVC and return audio output."""
-        return _rvc_pass(
-            self.voice.rvc_converter if rvc_enabled else None,
-            np.concatenate(chunk_buffer),
-            last_context,
-            self._sample_rate,
-            self._overlap_len,
-            self._say,
-        )
-    
+                    ready = self.audio_ready.get(seq_id)
+                    if ready is not None:
+                        ready.set()
+                with self._playback_ready:
+                    self._playback_ready.notify_all()
+
+    def _my_turn(self, seq_id):
+        """Wait until every earlier sentence is converted. False if dropped.
+
+        One conversion uses the whole processor. Two at once make the sentence
+        someone is waiting for share it with one nobody has reached yet.
+        """
+        while self._wanted(seq_id):
+            with self._buffer_lock:
+                earlier = any(s < seq_id and not ready.is_set()
+                              for s, ready in self.audio_ready.items())
+            if not earlier:
+                return True
+            with self._playback_ready:
+                self._playback_ready.wait(timeout=0.05)
+        return False
+
+    def _process_sentence(self, seq_id: int, text: str):
+        """Make one sentence and put its pieces in its slot as they are ready."""
+        for piece in _spoken_pieces(self.voice, text,
+                                    lambda: self._my_turn(seq_id), self._say):
+            with self._buffer_lock:
+                if seq_id not in self.audio_buffers:
+                    return
+                self.audio_buffers[seq_id].append(piece)
+            with self._playback_ready:
+                self._playback_ready.notify_all()
+
     def _playback_loop(self):
         """Background thread that plays audio in sequence order."""
-        channels = 1
-        
-        # Keep stream open for continuous playback
-        stream = None
-        try:
-            stream = sd.OutputStream(samplerate=self._sample_rate, channels=channels, dtype='int16')
-            stream.start()
-            
-            while not self._stop_event.is_set():
-                try:
-                    seq_id = self._playback_sequence
-                    
-                    # Check if this sequence exists
-                    with self._buffer_lock:
-                        has_seq = seq_id in self.audio_buffers
-                    
-                    if not has_seq:
-                        # Wait for work
-                        with self._playback_ready:
-                            self._playback_ready.wait(timeout=0.5)
-                        continue
-                    
-                    # Play all available chunks for this sequence
-                    while True:
-                        if self._interrupted.is_set() or self._stop_event.is_set():
-                            break
-                        
-                        # Get next chunk if available
-                        with self._buffer_lock:
-                            if seq_id in self.audio_buffers and self.audio_buffers[seq_id]:
-                                audio_chunk = self.audio_buffers[seq_id].pop(0)
-                            else:
-                                audio_chunk = None
-                        
-                        if audio_chunk is not None:
-                            # Play immediately
-                            if stream and len(audio_chunk) > 0:
-                                stream.write(audio_chunk)
-                        else:
-                            # No chunk available - check if sentence is done
-                            if seq_id in self.audio_ready and self.audio_ready[seq_id].is_set():
-                                # Sentence complete, move to next
-                                break
-                            else:
-                                # Wait for more chunks
-                                with self._playback_ready:
-                                    self._playback_ready.wait(timeout=0.1)
-                    
-                    # Clean up this sequence and move to next
-                    with self._buffer_lock:
-                        if seq_id in self.audio_buffers:
-                            del self.audio_buffers[seq_id]
-                        if seq_id in self.audio_ready:
-                            del self.audio_ready[seq_id]
-                    
+        while not self._stop_event.is_set():
+            with self._buffer_lock:
+                seq_id = self._playback_sequence
+                waiting = seq_id in self.audio_buffers
+            if not waiting:
+                with self._playback_ready:
+                    self._playback_ready.wait(timeout=0.1)
+                continue
+            try:
+                # The voice's own stream: held between sentences, reopened when
+                # the device went away, and silenced at once by voice.stop().
+                with self.voice._speaking_stream(self.voice.output_rate) as stream:
+                    self._play_sentence(seq_id, stream)
+            except Exception as e:
+                self._say(f"[red]Playback error: {e}[/red]")
+            with self._buffer_lock:
+                self.audio_buffers.pop(seq_id, None)
+                self.audio_ready.pop(seq_id, None)
+                # clear() may have moved playback on already. Stepping once more
+                # from there skipped the next sentence, for good.
+                if self._playback_sequence == seq_id:
                     self._playback_sequence += 1
-                            
-                except Exception as e:
-                    self._say(f"[red]Playback error: {e}[/red]")
-        finally:
-            if stream:
-                stream.stop()
-                stream.close()
+
+    def _play_sentence(self, seq_id, stream):
+        if stream is None:
+            self._say("[red]Playback error: no output device, a sentence was not heard[/red]")
+        step = max(1, int(self.voice.output_rate * 0.1))
+        while self._wanted(seq_id):
+            # Both read under one lock: the last piece is stored before the
+            # sentence is marked finished, so finished and empty means all heard.
+            with self._buffer_lock:
+                pieces, ready = self.audio_buffers.get(seq_id), self.audio_ready.get(seq_id)
+                piece = pieces.pop(0) if pieces else None
+                finished = ready is None or ready.is_set()
+            if piece is None:
+                if finished:
+                    return
+                with self._playback_ready:
+                    self._playback_ready.wait(timeout=0.05)
+                continue
+            for i in range(0, len(piece) if stream is not None else 0, step):
+                if not self._wanted(seq_id):
+                    return
+                stream.write(piece[i:i + step])
     
     def _synthesize_to_buffer(self, text: str) -> np.ndarray:
         """
         Synthesize text to audio buffer without playing.
         
         This uses the fast_mode path if RVC is enabled, otherwise falls back to full synthesis.
-        Returns numpy array of int16 audio samples.
+        Returns numpy array of int16 audio samples at `voice.output_rate`.
         """
         # Use the fast path which already handles RVC
         use_fast = (
@@ -674,33 +636,18 @@ class SpeechQueue:
     
     def _synthesize_fast_to_buffer(self, text: str) -> np.ndarray:
         """Fast synthesis path with RVC - returns audio buffer."""
-        sample_rate = self.voice.voice.config.sample_rate
-        
         synth_config = _synth_config(self.voice.settings)
+        interruptions = self._interruptions
         
-        # Collect all chunks
         chunk_buffer = []
         for chunk in self.voice.voice.synthesize(text, synth_config):
-            if self._interrupted.is_set():
+            if self._interruptions != interruptions:
                 return None
-            data = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
-            chunk_buffer.append(data)
+            chunk_buffer.append(np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16))
         
         if not chunk_buffer:
             return None
-            
-        raw_audio = np.concatenate(chunk_buffer)
-        
-        # Apply RVC if available
-        if self.voice.rvc_converter is not None and self.voice._rvc_ready:
-            try:
-                converted_audio = self.voice.rvc_converter.convert(raw_audio, sample_rate)
-                return converted_audio
-            except Exception as e:
-                self._say(f"[yellow]RVC conversion failed in buffer: {e}[/yellow]")
-                return raw_audio
-        
-        return raw_audio
+        return self.voice._convert(np.concatenate(chunk_buffer), self._say)
     
     def _synthesize_full_to_buffer(self, text: str) -> np.ndarray:
         """Full synthesis path with dynamics - returns audio buffer."""
@@ -716,9 +663,10 @@ class SpeechQueue:
         
         current_pitch_semitones = 0
         all_audio_data = []
+        interruptions = self._interruptions
         
         for part in parts:
-            if self._interrupted.is_set():
+            if self._interruptions != interruptions:
                 return None
                 
             if part.startswith('[pause='):
@@ -762,14 +710,7 @@ class SpeechQueue:
             
         final_audio = np.concatenate(all_audio_data)
         
-        # Apply RVC if available
-        if self.voice.rvc_converter is not None and len(final_audio) > 0:
-            try:
-                final_audio = self.voice.rvc_converter.convert(final_audio, sample_rate)
-            except Exception as e:
-                self._say(f"[yellow]RVC conversion failed: {e}[/yellow]")
-        
-        return final_audio
+        return self.voice._convert(final_audio, self._say)
 
 class Voice:
     def _say(self, text, level=None):
@@ -812,6 +753,8 @@ class Voice:
         self._rvc_ready = False
         self._rvc_init_thread = None
         self._rvc_ready_callback = None
+        # Seconds of conversion per second of speech, learned as she speaks.
+        self._pace = 0.8
         
         # Start background RVC initialization if enabled
         if self._rvc_settings.get('enabled') and self._rvc_settings.get('model_path'):
@@ -819,6 +762,41 @@ class Voice:
             self._rvc_init_thread = threading.Thread(target=self._init_rvc_background, daemon=True)
             self._rvc_init_thread.start()
     
+    @property
+    def converting(self):
+        """Is the voice converter loaded and in use?"""
+        return self._rvc_ready and self.rvc_converter is not None
+
+    @property
+    def output_rate(self):
+        """The sample rate of everything she says aloud.
+
+        An .onnx voice is made at 40 kHz and stays there. It was brought back
+        down to Piper's 22050, which threw away everything above 11 kHz and left
+        her sounding muffled (operator, by ear, 2026-12-19). Known from the
+        settings, so it is the same before the converter has loaded.
+        """
+        rvc = self._rvc_settings
+        if rvc.get('enabled') and str(rvc.get('model_path') or '').lower().endswith('.onnx'):
+            return RVC_ONNX_RATE
+        return self.voice.config.sample_rate
+
+    def _convert(self, audio, say):
+        """Piper's sound in her own voice, at `output_rate`.
+
+        A conversion that fails is said and the plain voice is used, so the words
+        are still heard.
+        """
+        rate, out_rate = self.voice.config.sample_rate, self.output_rate
+        if self.converting and len(audio):
+            try:
+                if getattr(self.rvc_converter, 'target_sr', None):
+                    return self.rvc_converter.convert(audio, rate, output_rate=out_rate)
+                return to_rate(self.rvc_converter.convert(audio, rate), rate, out_rate)
+            except Exception as e:
+                say(f"[yellow]RVC conversion failed: {e}[/yellow]")
+        return to_rate(audio, rate, out_rate)
+
     def set_rvc_ready_callback(self, callback):
         """Set a callback to be called when RVC is ready. Callback receives (success: bool, message: str)."""
         self._rvc_ready_callback = callback
@@ -977,46 +955,21 @@ class Voice:
     def say_fast(self, text: str) -> None:
         """Fast-path TTS with RVC: she starts talking at once and does not stop.
 
-        Two things used to put silence into every reply, and both were about
-        WHEN the work happened rather than how much of it there was.
-
-        1.5s of speech was accumulated before the first conversion pass. Piper
-        yields a chunk per sentence, so that did not slice a sentence finer --
-        it waited for a SECOND sentence, and often a third, before converting
-        anything. A short opening line went unheard until the one after it had
-        been synthesized too.
-
-        Worse, conversion and playback shared this thread. `st.write()` blocks
-        until the device has taken the audio, so piper and RVC for chunk N+1
-        did not begin until chunk N had finished playing: every join cost a
-        full conversion in silence. Piper yields a chunk per sentence, which is
-        why it was heard as a delay at punctuation.
-
-        So the first sentence is flushed on its own and the chunks after it
-        grow back to the efficient size, and playback runs on its own thread
-        fed by a queue -- chunk N is in the speakers while chunk N+1 is being
-        made. Overlap context across the join is unchanged.
-
-        The device itself is no longer opened per call; see IDLE_STREAM_SECONDS.
+        Making the sound and playing it are on separate threads: `st.write()`
+        blocks until the device has taken the audio, so on one thread every join
+        cost a full conversion in silence. How a sentence is cut up is
+        _spoken_pieces, shared with SpeechQueue. The device is not opened per
+        call; see IDLE_STREAM_SECONDS.
         """
         self._interrupted = False
 
         if not text.strip():
             return
 
-        sample_rate = self.voice.config.sample_rate
+        sample_rate = self.output_rate
         channels = 1
 
         self._say(f"[cyan]DEBUG: say_fast called for: '{text[:20]}...'[/cyan]")
-
-        chunk_buffer = []
-        buffer_len = 0
-        overlap_len = int(sample_rate * OVERLAP_SECONDS)
-        full_target = int(sample_rate * FULL_CHUNK_SECONDS)
-        # Only the chunk someone is actually waiting on needs to be small.
-        accumulate_target = int(sample_rate * FIRST_CHUNK_SECONDS)
-        last_context = np.array([], dtype=np.int16)
-        converter = self.rvc_converter if self._rvc_ready else None
 
         # The shared stream: already open if she spoke a moment ago, which is
         # the common case for a reply arriving as several fragments.
@@ -1056,45 +1009,8 @@ class Voice:
         player.start()
 
         try:
-            synth_config = _synth_config(self.settings)
-
-            self._say("[cyan]DEBUG: Starting Piper synthesis loop...[/cyan]")
-            chunk_count = 0
-
-            for chunk in self.voice.synthesize(text, synth_config):
-                if self._interrupted:
-                    self._say("[yellow]DEBUG: Interrupted in synth loop[/yellow]")
-                    break
-
-                chunk_count += 1
-                data = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
-                chunk_buffer.append(data)
-                buffer_len += len(data)
-
-                if buffer_len >= accumulate_target:
-                    self._say(f"[cyan]DEBUG: Flushing buffer (len={buffer_len})[/cyan]")
-                    audio_out, last_context = _rvc_pass(
-                        converter, np.concatenate(chunk_buffer), last_context,
-                        sample_rate, overlap_len, self._say,
-                    )
-                    chunk_buffer = []
-                    buffer_len = 0
-                    # Past the first pass the listener is no longer waiting on
-                    # us, so take the larger, cheaper buffer from here on.
-                    accumulate_target = full_target
-                    play_q.put(audio_out)
-
-            self._say(f"[cyan]DEBUG: Piper loop finished. Chunks: {chunk_count}. Buffer remnant: {buffer_len}[/cyan]")
-
-            # Process remaining buffer
-            if chunk_buffer and not self._interrupted:
-                audio_out, last_context = _rvc_pass(
-                    converter, np.concatenate(chunk_buffer), last_context,
-                    sample_rate, overlap_len, self._say,
-                )
-                play_q.put(audio_out)
-
-            self._say("[green]DEBUG: say_fast synthesis FINISHED completely[/green]")
+            for piece in _spoken_pieces(self, text, lambda: not self._interrupted, self._say):
+                play_q.put(piece)
 
         finally:
             # The stream cannot be released until the last chunk is written.
@@ -1231,11 +1147,7 @@ class Voice:
         # Apply RVC voice conversion if enabled
         if self.rvc_converter is not None and len(final_audio) > 0 and not self._interrupted:
             self._say("[cyan]Applying RVC voice conversion...[/cyan]")
-            try:
-                final_audio = self.rvc_converter.convert(final_audio, sample_rate)
-                self._say("[OK] RVC conversion complete.")
-            except Exception as e:
-                self._say(f"[bold yellow]RVC conversion failed: {e}[/bold yellow]")
+            final_audio, sample_rate = self._convert(final_audio, self._say), self.output_rate
         
         # Play audio after RVC conversion (if RVC was enabled and speak is on)
         if rvc_enabled and speak_flag and len(final_audio) > 0 and not self._interrupted:

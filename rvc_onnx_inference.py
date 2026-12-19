@@ -22,7 +22,22 @@ import numpy as np
 from typing import Optional
 import onnxruntime as ort
 
+from rvc_inference import RVC_ONNX_RATE, to_rate
+
 logger = logging.getLogger("StreamAudio.rvc")
+
+
+def coarse_pitch(hz: np.ndarray) -> np.ndarray:
+    """Pitch in Hz as the 1-255 steps RVC models are trained on.
+
+    The steps are even on the MEL scale. They were spread evenly in Hz here,
+    which told the model she was speaking far lower than she was, and rounded
+    her consonants off (operator, by ear, 2026-12-19).
+    """
+    mel = lambda f: 1127.0 * np.log(1.0 + np.asarray(f, dtype=np.float64) / 700.0)
+    low, high = mel(50.0), mel(1100.0)
+    return np.clip(np.rint((mel(hz) - low) * 254.0 / (high - low) + 1.0),
+                   1, 255).astype(np.int64)
 
 
 class RVCOnnxConverter:
@@ -41,7 +56,7 @@ class RVCOnnxConverter:
         device: str = "cpu",
         pitch_shift: int = 0,
         hop_size: int = 512,
-        sample_rate: int = 40000
+        sample_rate: int = RVC_ONNX_RATE
     ):
         """
         Initialize the ONNX RVC converter.
@@ -221,13 +236,7 @@ class RVCOnnxConverter:
             ).astype(np.float32)
             pitch_hz[:] = 200.0  # Default pitch for warmup
             
-            f0_bin = 256
-            f0_min = 50.0
-            f0_max = 1100.0
-            pitch_coarse = np.clip(
-                np.round((pitch_hz - f0_min) / (f0_max - f0_min) * f0_bin).astype(np.int64),
-                1, f0_bin - 1
-            )
+            pitch_coarse = coarse_pitch(pitch_hz)
             
             inputs = {
                 "feats": features.astype(np.float32),
@@ -243,13 +252,18 @@ class RVCOnnxConverter:
         except Exception as e:
             logger.warning(f"Warmup failed (non-critical): {e}")
     
-    def convert(self, audio_int16: np.ndarray, sample_rate: int = 22050) -> np.ndarray:
+    def convert(self, audio_int16: np.ndarray, sample_rate: int = 22050,
+                output_rate: Optional[int] = None) -> np.ndarray:
         """
         Convert audio using ONNX RVC.
         
         Args:
             audio_int16: Input audio as int16 numpy array
             sample_rate: Sample rate of input audio
+            output_rate: Sample rate to return. The input's own when left out;
+                ask for `target_sr` to keep everything the model made. Going
+                back down to Piper's 22050 cuts off all sound above 11 kHz,
+                which is where s, t and f live.
             
         Returns:
             Converted audio as int16 numpy array
@@ -257,6 +271,8 @@ class RVCOnnxConverter:
         if len(audio_int16) == 0:
             return audio_int16
         
+        output_rate = output_rate or sample_rate
+
         # NO CHUNKING - pass full audio through to preserve natural speech flow
         # (breaths, pauses, transitions are essential for natural RVC output)
         
@@ -264,10 +280,7 @@ class RVCOnnxConverter:
         audio_float = audio_int16.astype(np.float32) / 32768.0
         
         # Resample to model's expected rate
-        if sample_rate != self.target_sr:
-            from scipy.signal import resample
-            num_samples = int(len(audio_float) * self.target_sr / sample_rate)
-            audio_float = resample(audio_float, num_samples).astype(np.float32)
+        audio_float = to_rate(audio_float, sample_rate, self.target_sr)
         
         # Extract features
         features = self._extract_features(audio_float, self.target_sr)
@@ -299,20 +312,7 @@ class RVCOnnxConverter:
                 # TTS audio typically has consistent pitch - use 200Hz default (female)
                 pitch_hz = np.full(feat_len, 200.0, dtype=np.float32)
             
-            # Convert F0 Hz to coarse pitch index
-            # RVC expects coarse pitch as integer representing pitch bins
-            f0_bin = 256  # Number of pitch bins
-            f0_min = 50.0
-            f0_max = 1100.0
-            
-            # Linear mapping to bin indices
-            pitch_coarse = np.zeros(feat_len, dtype=np.int64)
-            voiced_mask = pitch_hz > f0_min
-            if voiced_mask.any():
-                pitch_coarse[voiced_mask] = np.clip(
-                    np.round((pitch_hz[voiced_mask] - f0_min) / (f0_max - f0_min) * f0_bin).astype(np.int64),
-                    1, f0_bin - 1
-                )
+            pitch_coarse = coarse_pitch(pitch_hz)
             
             # pitchf is the ACTUAL F0 in Hz (not normalized!)
             pitch_f = pitch_hz.copy()
@@ -346,11 +346,7 @@ class RVCOnnxConverter:
             logger.debug(f"Model outputs: {list(self.model_outputs.keys())}")
             raise
         
-        # Resample back to original rate
-        if sample_rate != self.target_sr:
-            from scipy.signal import resample
-            num_samples = int(len(audio_out) * sample_rate / self.target_sr)
-            audio_out = resample(audio_out, num_samples)
+        audio_out = to_rate(audio_out, self.target_sr, output_rate)
         
         # Output normalization - ensure audible output
         out_max = np.abs(audio_out).max()
@@ -361,12 +357,13 @@ class RVCOnnxConverter:
             logger.debug(f"  Input stats: min={np.abs(audio_float).min():.3f} max={np.abs(audio_float).max():.3f} mean={np.abs(audio_float).mean():.3f}")
             logger.debug(f"  Feature stats: min={features.min():.3f} max={features.max():.3f} mean={features.mean():.3f}")
             # Return input audio as-is since RVC failed
-            return audio_int16
+            return to_rate(audio_int16, sample_rate, output_rate)
         
-        if out_max > 0 and out_max < 0.5:
-            # Aggressive normalization for quiet output
-            # Target 0.5 peak (about 50% of maximum amplitude)
-            gain = min(0.5 / out_max, 8.0)  # Allow up to 8x boost
+        # Measured against what came in: a quiet piece of a sentence is meant to
+        # be quiet, and raising it made it jump out from the pieces around it.
+        loud = min(1.0, float(np.abs(audio_float).max()))
+        if out_max < 0.5 * loud:
+            gain = min(0.5 * loud / out_max, 8.0)  # Allow up to 8x boost
             audio_out = audio_out * gain
             logger.debug(f"[INFO] Boosted quiet RVC output by {gain:.2f}x (was {out_max:.3f})")
         

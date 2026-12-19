@@ -20,6 +20,24 @@ import wave
 import numpy as np
 from typing import Optional
 
+# What the .onnx voices produce.
+RVC_ONNX_RATE = 40000
+
+
+def to_rate(audio: np.ndarray, rate: int, wanted: int) -> np.ndarray:
+    """The same sound at another sample rate; int16 in gives int16 out."""
+    if rate == wanted or len(audio) == 0:
+        return audio
+    from math import gcd
+    from scipy.signal import resample_poly
+    g = gcd(int(rate), int(wanted))
+    whole = audio.dtype == np.int16
+    out = resample_poly(audio.astype(np.float32), int(wanted) // g, int(rate) // g)
+    if whole:
+        return np.clip(np.rint(out), -32768, 32767).astype(np.int16)
+    return out.astype(np.float32)
+
+
 # Lazy import to avoid loading RVC dependencies when not needed
 _rvc_inference = None
 
