@@ -122,6 +122,30 @@ class TheQueue(unittest.TestCase):
         self.assertEqual(numbers(), list(range(1, 9)))
         q.stop()
 
+    def test_the_loudness_of_what_is_played_is_reported_twelve_times_a_second(self):
+        q, _ = make()
+        levels = []
+        q.on_level = levels.append
+        q.enqueue("5 1.0")              # one second of a constant sound, 500/32768 loud
+        self.assertTrue(drained(q), "the queue never emptied")
+        q.stop()
+        sound = [v for v in levels if v > 0]
+        self.assertTrue(10 <= len(sound) <= 18,
+                        "one second should report about %d times, got %d" % (sa.LEVEL_HZ, len(sound)))
+        for v in sound:
+            self.assertAlmostEqual(v, 500 / 32768, places=4)
+        self.assertEqual(levels[-1], 0.0, "the mouth did not close when the sentence ended")
+
+    def test_a_host_that_fails_on_a_level_does_not_stop_the_voice(self):
+        q, _ = make()
+        def broken(_level): raise RuntimeError("the body went away")
+        q.on_level = broken
+        q.enqueue("1 1.0")
+        q.enqueue("2 1.0")
+        self.assertTrue(drained(q), "the queue never emptied")
+        self.assertEqual(numbers(), [1, 2])
+        q.stop()
+
     def test_a_sentence_right_after_an_interruption_is_heard(self):
         q, _ = make()
         q.enqueue("1 10")

@@ -132,6 +132,12 @@ if "rvc" in DEFAULT_SETTINGS and DEFAULT_SETTINGS["rvc"].get("index_path"):
 # watching for silence.
 IDLE_STREAM_SECONDS = 20.0
 
+# How often the loudness of what is being played is reported, per second.
+# Playback is written to the device in slices this long, so the report is
+# tied to the sound going out and costs no loop or timer of its own. 12 a
+# second is enough for a mouth to follow speech.
+LEVEL_HZ = 12
+
 # How a sentence is cut up for the voice converter.
 #
 # Piper hands over a whole sentence at once, quickly (7s of speech in 0.4s).
@@ -347,105 +353,119 @@ def _synth_config(settings):
     return config
 
 
+def _loudness(piece):
+    """How loud a slice of 16-bit sound is, 0.0 (silence) to 1.0 (full scale)."""
+    if not len(piece):
+        return 0.0
+    rms = float(np.sqrt(np.mean(np.square(piece.astype(np.float32)))))
+    return min(1.0, rms / 32768.0)
+
+
 class SpeechQueue:
     """
     Manages pre-buffering of TTS+RVC audio for seamless playback.
-    
+
     Uses PARALLEL processing with ordered playback:
     - Multiple worker threads process sentences simultaneously
     - Sentences are assigned sequence numbers for ordering
     - Playback waits for audio in sequence order
-    
+
     Key insight: While sentence N is playing, sentences N+1, N+2 are already processing.
+
+    `on_level`, when given, is called as on_level(level) with the loudness (0.0
+    to 1.0) of the sound being played, LEVEL_HZ times a second while she speaks,
+    and with 0.0 when a sentence ends or is cut off. A host that moves a mouth
+    to her voice sets it; it runs on the playback thread, so it must not block.
     """
 
     def _say(self, text, level=None):
         _say(getattr(self, "console", None), getattr(self, "headless", False), text, level)
 
-    def __init__(self, voice_instance, headless=False, num_workers=2):
+    def __init__(self, voice_instance, headless=False, num_workers=2, on_level=None):
         self.voice = voice_instance
         self.headless = headless
         self.console = Console() if not headless else None
         self.num_workers = num_workers
-        
+        self.on_level = on_level
+
         # Queues
         self.text_queue = queue.Queue()  # (sequence_id, text)
         self.audio_buffers = {}  # sequence_id -> list of audio chunks
         self.audio_ready = {}   # sequence_id -> Event (signals when all chunks are ready)
         self._buffer_lock = threading.Lock()
-        
+
         # Playback coordination
         self._next_sequence = 0  # Next sequence number to assign
         self._playback_sequence = 0  # Next sequence number to play
         self._playback_ready = threading.Condition()
-        
+
         # Control flags
         self._stop_event = threading.Event()
         self._interruptions = 0
         self._is_running = False
-        
+
         # Threads
         self._worker_threads = []
         self._playback_thread = None
-        
+
     def start(self):
         """Start background processing and playback threads."""
         if self._is_running:
             return
-            
+
         self._stop_event.clear()
         self._is_running = True
         # Sequence numbers are never handed out twice. A slot that is gone is how
         # a worker knows its sentence was dropped, so a reused number would let
         # an abandoned sentence speak into a new one's place.
-        
+
         # Start multiple worker threads for parallel processing
         for i in range(self.num_workers):
             t = threading.Thread(target=self._worker_loop, daemon=True, name=f"SpeechQueue-Worker-{i}")
             t.start()
             self._worker_threads.append(t)
-        
+
         # Start playback thread
         self._playback_thread = threading.Thread(target=self._playback_loop, daemon=True, name="SpeechQueue-Playback")
         self._playback_thread.start()
-        
+
         self._say(f"[green]✔ SpeechQueue started with {self.num_workers} workers[/green]")
-    
+
     def stop(self):
         """Stop all threads and clear queues."""
         if not self._is_running:
             return
-            
+
         self._stop_event.set()
         self._is_running = False
-        
+
         # Wake up any waiting threads
         with self._playback_ready:
             self._playback_ready.notify_all()
-        
+
         # Clear queues
         while not self.text_queue.empty():
             try:
                 self.text_queue.get_nowait()
             except queue.Empty:
                 break
-        
+
         # Wait for threads to finish
         for t in self._worker_threads:
             if t.is_alive():
                 t.join(timeout=1.0)
         self._worker_threads.clear()
-        
+
         if self._playback_thread and self._playback_thread.is_alive():
             self._playback_thread.join(timeout=2.0)
-            
+
         # Clear buffers
         with self._buffer_lock:
             self.audio_buffers.clear()
             self.audio_ready.clear()
-            
+
         self._say("[yellow]SpeechQueue stopped[/yellow]")
-    
+
     def enqueue(self, text: str):
         """
         Add text to be spoken (non-blocking).
@@ -469,7 +489,7 @@ class SpeechQueue:
             # Playback may be parked waiting for exactly this sequence.
             with self._playback_ready:
                 self._playback_ready.notify_all()
-    
+
     def clear(self):
         """Clear pending utterances.
 
@@ -515,13 +535,13 @@ class SpeechQueue:
         self._interruptions += 1
         self.clear()
         self.voice.stop()
-    
+
     def is_empty(self):
         """Check if the queue has no pending or playing items."""
         with self._buffer_lock:
             has_buffers = bool(self.audio_buffers)
         return self.text_queue.empty() and not has_buffers
-    
+
     def _wanted(self, seq_id):
         """Is this sentence still to be spoken? clear() takes its slot away."""
         with self._buffer_lock:
@@ -600,82 +620,98 @@ class SpeechQueue:
                 if self._playback_sequence == seq_id:
                     self._playback_sequence += 1
 
+    def _report_level(self, level):
+        """Tell the host how loud the sound going out is. Never lets it break playback."""
+        if self.on_level is None:
+            return
+        try:
+            self.on_level(level)
+        except Exception as e:
+            self._say(f"[yellow]on_level failed: {e}[/yellow]")
+
     def _play_sentence(self, seq_id, stream):
         if stream is None:
             self._say("[red]Playback error: no output device, a sentence was not heard[/red]")
-        step = max(1, int(self.voice.output_rate * 0.1))
-        while self._wanted(seq_id):
-            # Both read under one lock: the last piece is stored before the
-            # sentence is marked finished, so finished and empty means all heard.
-            with self._buffer_lock:
-                pieces, ready = self.audio_buffers.get(seq_id), self.audio_ready.get(seq_id)
-                piece = pieces.pop(0) if pieces else None
-                finished = ready is None or ready.is_set()
-            if piece is None:
-                if finished:
-                    return
-                with self._playback_ready:
-                    self._playback_ready.wait(timeout=0.05)
-                continue
-            for i in range(0, len(piece) if stream is not None else 0, step):
-                if not self._wanted(seq_id):
-                    return
-                stream.write(piece[i:i + step])
-    
+        # Written in slices of 1/LEVEL_HZ s, so each write is one loudness report.
+        step = max(1, int(self.voice.output_rate / LEVEL_HZ))
+        try:
+            while self._wanted(seq_id):
+                # Both read under one lock: the last piece is stored before the
+                # sentence is marked finished, so finished and empty means all heard.
+                with self._buffer_lock:
+                    pieces, ready = self.audio_buffers.get(seq_id), self.audio_ready.get(seq_id)
+                    piece = pieces.pop(0) if pieces else None
+                    finished = ready is None or ready.is_set()
+                if piece is None:
+                    if finished:
+                        return
+                    with self._playback_ready:
+                        self._playback_ready.wait(timeout=0.05)
+                    continue
+                for i in range(0, len(piece) if stream is not None else 0, step):
+                    if not self._wanted(seq_id):
+                        return
+                    part = piece[i:i + step]
+                    self._report_level(_loudness(part))
+                    stream.write(part)
+        finally:
+            # Ended, finished or cut off: the mouth closes.
+            self._report_level(0.0)
+
     def _synthesize_to_buffer(self, text: str) -> np.ndarray:
         """
         Synthesize text to audio buffer without playing.
-        
+
         This uses the fast_mode path if RVC is enabled, otherwise falls back to full synthesis.
         Returns numpy array of int16 audio samples at `voice.output_rate`.
         """
         # Use the fast path which already handles RVC
         use_fast = (
-            self.voice._rvc_settings.get('fast_mode', False) 
-            and self.voice.rvc_converter is not None 
+            self.voice._rvc_settings.get('fast_mode', False)
+            and self.voice.rvc_converter is not None
             and self.voice._rvc_ready
         )
-        
+
         if use_fast:
             return self._synthesize_fast_to_buffer(text)
         else:
             return self._synthesize_full_to_buffer(text)
-    
+
     def _synthesize_fast_to_buffer(self, text: str) -> np.ndarray:
         """Fast synthesis path with RVC - returns audio buffer."""
         synth_config = _synth_config(self.voice.settings)
         interruptions = self._interruptions
-        
+
         chunk_buffer = []
         for chunk in self.voice.voice.synthesize(text, synth_config):
             if self._interruptions != interruptions:
                 return None
             chunk_buffer.append(np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16))
-        
+
         if not chunk_buffer:
             return None
         return self.voice._convert(np.concatenate(chunk_buffer), self._say)
-    
+
     def _synthesize_full_to_buffer(self, text: str) -> np.ndarray:
         """Full synthesis path with dynamics - returns audio buffer."""
         # Process with dynamics
         processed_text = self.voice.dynamics_generator.process(text)
-        
+
         tag_regex = r'(\[pause=\d+\]|\[scale=[\d.]+\]|\[pitch=[\d.-]+\]|\[noise_scale=[\d.]+\]|\[noise_w=[\d.]+\])'
         parts = [p for p in re.split(tag_regex, processed_text) if p]
-        
+
         sample_rate = self.voice.voice.config.sample_rate
         channels = 1
         synth_config = _synth_config(self.voice.settings)
-        
+
         current_pitch_semitones = 0
         all_audio_data = []
         interruptions = self._interruptions
-        
+
         for part in parts:
             if self._interruptions != interruptions:
                 return None
-                
+
             if part.startswith('[pause='):
                 duration_ms = int(part.strip('[]').split('=')[1])
                 silence = np.zeros(int(sample_rate * (duration_ms / 1000.0)), dtype=np.int16)
@@ -693,13 +729,13 @@ class SpeechQueue:
             else:
                 if not part.strip():
                     continue
-                raw_chunks = [np.frombuffer(c.audio_int16_bytes, dtype=np.int16) 
+                raw_chunks = [np.frombuffer(c.audio_int16_bytes, dtype=np.int16)
                              for c in self.voice.voice.synthesize(part, synth_config)]
                 if not raw_chunks:
                     continue
                 audio_int16 = np.concatenate(raw_chunks)
                 final_part_audio = audio_int16
-                
+
                 if current_pitch_semitones != 0:
                     speed = 2.0 ** (current_pitch_semitones / 12.0)
                     audio_float32 = (audio_int16 / 32768.0).astype(np.float32)
@@ -709,14 +745,14 @@ class SpeechQueue:
                     stretched_audio = writer.data
                     resampled_audio = resample(stretched_audio, len(audio_int16), axis=1)
                     final_part_audio = (resampled_audio.flatten() * 32768.0).astype(np.int16)
-                
+
                 all_audio_data.append(final_part_audio)
-        
+
         if not all_audio_data:
             return None
-            
+
         final_audio = np.concatenate(all_audio_data)
-        
+
         return self.voice._convert(final_audio, self._say)
 
 class Voice:
@@ -738,7 +774,7 @@ class Voice:
                 self._say(f"[green]✔ Loaded settings from {settings_path}[/green]")
             except Exception as e:
                 self._say(f"[bold red]Error loading {settings_path}: {e}[/bold red]")
-        
+
         self.dynamics_generator = DynamicsGenerator(self.settings['dynamics'], seed=1) # Use a fixed seed for deterministic tests
         self._interrupted = False
 
@@ -753,7 +789,7 @@ class Voice:
         start_time = time.time()
         self.voice = PiperVoice.load(self.settings['model_path'], self.settings['config_path'])
         self._say(f"[green]✔ Model loaded in {time.time() - start_time:.2f} seconds.[/green]")
-        
+
         # RVC voice converter - initialized in background to avoid blocking startup
         self.rvc_converter = None
         self._rvc_settings = self.settings.get('rvc', {})
@@ -762,13 +798,13 @@ class Voice:
         self._rvc_ready_callback = None
         # Seconds of conversion per second of speech, learned as she speaks.
         self._pace = 0.8
-        
+
         # Start background RVC initialization if enabled
         if self._rvc_settings.get('enabled') and self._rvc_settings.get('model_path'):
             self._say("[cyan]RVC voice conversion enabled - loading in background...[/cyan]")
             self._rvc_init_thread = threading.Thread(target=self._init_rvc_background, daemon=True)
             self._rvc_init_thread.start()
-    
+
     @property
     def converting(self):
         """Is the voice converter loaded and in use?"""
@@ -810,7 +846,7 @@ class Voice:
         # If already ready, call immediately
         if self._rvc_ready:
             callback(self.rvc_converter is not None, "RVC already initialized")
-    
+
     def _init_rvc_background(self):
         """Initialize RVC converter in background thread."""
         try:
@@ -819,12 +855,12 @@ class Voice:
             # Resolve relative paths
             if not os.path.isabs(rvc_model):
                 rvc_model = os.path.join(script_dir, rvc_model)
-            
+
             # Determine if ONNX or PyTorch model
             is_onnx = rvc_model.lower().endswith('.onnx')
-            
+
             rvc_start = time.time()
-            
+
             if is_onnx:
                 # ONNX model - use simpler params
                 self.rvc_converter = create_rvc_converter(
@@ -843,17 +879,17 @@ class Voice:
                     index_rate=self._rvc_settings.get('index_rate', 0.5),
                     protect=self._rvc_settings.get('protect', 0.5)
                 )
-            
-            
+
+
             # RVC is designed for real-time voice conversion - ready once loaded
             # Model stays "warm" (loaded) and becomes "hot" when TTS triggers
             self._say("[cyan]RVC model loaded and ready[/cyan]")
-            
-            
+
+
             load_time = time.time() - rvc_start
             self._rvc_ready = True
             self._say(f"[green]✔ RVC converter ready in {load_time:.2f} seconds.[/green]")
-            
+
             # Notify via callback
             if self._rvc_ready_callback:
                 self._rvc_ready_callback(True, f"RVC voice conversion ready ({load_time:.1f}s)")
@@ -861,14 +897,14 @@ class Voice:
             self._rvc_ready = True  # Mark as "done" even on failure to prevent waiting forever
             self._say(f"[bold yellow]⚠ RVC initialization failed: {e}[/bold yellow]")
             self.rvc_converter = None
-            
+
             # Notify via callback
             if self._rvc_ready_callback:
                 self._rvc_ready_callback(False, f"RVC init failed: {e}")
 
     def reset_dynamics(self):
         self.dynamics_generator.reset()
-    
+
     def stop(self):
         """Signals the current speech to stop.
 
@@ -1045,12 +1081,12 @@ class Voice:
 
         # If already interrupted before starting
         if self._interrupted: return None
-        
+
         # Fast mode: bypass dynamics when RVC is ready and fast_mode is enabled
         # Only use fast path for simple speech (no special tags)
         use_fast = (
-            self._rvc_settings.get('fast_mode', False) 
-            and self.rvc_converter is not None 
+            self._rvc_settings.get('fast_mode', False)
+            and self.rvc_converter is not None
             and self._rvc_ready
             and speak_flag
             and not re.search(r'\[(save|bytes|speak|file)[=\]]', text, re.IGNORECASE)
@@ -1073,7 +1109,7 @@ class Voice:
         if re.search(r'\[speak=(false|off)\]', text, re.IGNORECASE):
             speak_flag = False
             text = re.sub(r'\[speak=(false|off)\]', '', text, flags=re.IGNORECASE).strip()
-        
+
         def _replace_file_tag(match):
             filepath = next((g for g in match.groups() if g is not None), None)
             if filepath:
@@ -1090,10 +1126,10 @@ class Voice:
         if not self.headless:
             self._say("\n---")
             self.console.print(Syntax(processed_text, "ssml", theme="monokai", line_numbers=False))
-        
+
         tag_regex = r'(\[pause=\d+\]|\[scale=[\d.]+\]|\[pitch=[\d.-]+\]|\[noise_scale=[\d.]+\]|\[noise_w=[\d.]+\])'
         parts = [p for p in re.split(tag_regex, processed_text) if p]
-        
+
         sample_rate, channels = self.voice.config.sample_rate, 1
         synth_config = _synth_config(self.settings)
 
@@ -1109,12 +1145,12 @@ class Voice:
             progress_context = Progress(console=self.console) if not self.headless else nullcontext()
             with progress_context as progress:
                 task = progress.add_task("[cyan]Synthesizing...", total=len(parts)) if not self.headless else None
-                
+
                 for part in parts:
                     if self._interrupted:
                         self._say("[yellow]Speech interrupted.[/yellow]")
                         break
-                        
+
                     if not self.headless: progress.advance(task)
                     if part.startswith('[pause='):
                         duration_ms = int(part.strip('[]').split('=')[1])
@@ -1147,15 +1183,15 @@ class Voice:
 
                         if stream_during_synthesis and st: st.write(final_part_audio)
                         all_audio_data.append(final_part_audio)
-        
+
         self._say("---")
         final_audio = np.concatenate(all_audio_data) if all_audio_data else np.array([], dtype=np.int16)
-        
+
         # Apply RVC voice conversion if enabled
         if self.rvc_converter is not None and len(final_audio) > 0 and not self._interrupted:
             self._say("[cyan]Applying RVC voice conversion...[/cyan]")
             final_audio, sample_rate = self._convert(final_audio, self._say), self.output_rate
-        
+
         # Play audio after RVC conversion (if RVC was enabled and speak is on)
         if rvc_enabled and speak_flag and len(final_audio) > 0 and not self._interrupted:
             self._say("[cyan]Playing converted audio...[/cyan]")
@@ -1233,7 +1269,7 @@ def run_server():
     print("Background TTS service starting...")
     tts_voice = Voice(settings_path="settings.json", headless=True)
     print("Background TTS service ready.")
-    
+
     with Listener(ADDRESS, authkey=AUTH_KEY) as listener:
         while True:
             try:
