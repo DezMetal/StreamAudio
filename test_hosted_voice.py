@@ -23,9 +23,19 @@ from test_speech_queue import Piper, Speakers, drained, make, numbers
 class Theirs(http.server.BaseHTTPRequestHandler):
     """Says the first number in the text, as sound, a tenth of a second at a time."""
     protocol_version = "HTTP/1.1"
-    asked, fail, slow, seconds, gone = [], None, 0.0, 0.5, 0
+    asked, fail, slow, seconds, gone, plans = [], None, 0.0, 0.5, 0, 0
 
     def log_message(self, *_): pass
+
+    def do_GET(self):
+        Theirs.plans += 1
+        got = {"character_count": 1200, "character_limit": 75000, "next_character_count_reset_unix": 1799000000,
+               "current_overage": {"amount": "0", "currency": "usd"}} if self.path == "/v1/user/subscription" else {}
+        said = json.dumps(got if self.headers.get("xi-api-key") == "a-test-key" else {"detail": {}}).encode()
+        self.send_response(200 if self.headers.get("xi-api-key") == "a-test-key" else 401)
+        self.send_header("Content-Length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -40,6 +50,7 @@ class Theirs(http.server.BaseHTTPRequestHandler):
             return
         n = int("".join(c for c in body["text"] if c.isdigit()) or 1)
         self.send_response(200)
+        self.send_header("character-cost", str(len(body["text"])))
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         try:
@@ -69,7 +80,8 @@ class Hosted(unittest.TestCase):
         Speakers.heard = []
         self.q, self.voice = make()
         self.voice.settings["engine"] = "elevenlabs"
-        self.voice.elevenlabs = hosted_voice.HostedVoice(key="a-test-key")
+        self.voice.on_cost = self.voice.refused = None
+        self.voice.elevenlabs = self.voice._theirs(None, "a-test-key")
         self.voice._hosted_rests, self.voice._troubled, self.voice.on_trouble = 0.0, None, None
         self.told = []
         self.voice.on_trouble = self.told.append
@@ -145,6 +157,27 @@ class Hosted(unittest.TestCase):
         voice.settings["elevenlabs"]["voice_id"] = "w"
         self.assertEqual((voice.hosted, voice.voice, voice.elevenlabs.settings["voice_id"]), (True, None, "v"))
         self.assertEqual(mine["elevenlabs"]["voice_id"], "v", "the host's own settings were written into")
+
+    def test_what_a_line_cost_is_told_and_a_ceiling_is_kept(self):
+        costs = []
+        self.voice.on_cost = lambda **c: costs.append(c)
+        self.voice.use(elevenlabs={"model_id": "eleven_v4_turbo"})      # a new voice still tells
+        self.q.enqueue("1 abcdefghij")
+        self.assertTrue(drained(self.q))
+        self.assertEqual(costs, [{"characters": 12, "credits": 12, "usd": 0.00048, "model": "eleven_v4_turbo"}])
+        self.voice.refused = lambda: "That is today's limit."
+        self.q.enqueue("2 0.3")
+        self.assertTrue(drained(self.q))
+        self.assertEqual((len(costs), len(Theirs.asked), numbers()), (1, 1, [1, 2]), "our voice did not take over")
+        self.assertEqual(self.told, ["That is today's limit."])
+
+    def test_the_plan_is_asked_once_and_a_key_that_may_not_ask_says_so(self):
+        Theirs.plans = 0
+        words = self.voice.elevenlabs.plan_words()
+        self.assertIn("1,200 of 75,000 used", words)
+        self.voice.elevenlabs.plan_words()
+        self.assertEqual(Theirs.plans, 1)
+        self.assertIn("may not read the plan", hosted_voice.HostedVoice(key="other").plan_words())
 
     def test_changing_back_is_our_voice_from_the_next_line(self):
         self.voice.use("streamaudio")

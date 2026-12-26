@@ -14,13 +14,17 @@ The key is the person's own (ELEVENLABS_API_KEY, or `key` set by the host). It i
 kept in a settings file here. What is said goes to ElevenLabs to be spoken.
 """
 import json
+import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 RATE = 24000                    # raw sound above this needs one of their larger plans
 SERVER = "https://api.elevenlabs.io"
@@ -31,7 +35,13 @@ DEFAULTS = {
     "language_code": None,      # None: told from the words, so English and Japanese can mix
     "stability": 0.5,           # lower is more expressive and less even
     "similarity_boost": 0.75,
+    "usd_per_1k": None,         # dollars per 1,000 characters; None: LIST_PRICE
 }
+
+#: Their published price per 1,000 characters (elevenlabs.io/pricing/api, 2026-12-26). A
+#: plan's included characters are already paid for, so this is what a line is worth.
+LIST_PRICE = {"eleven_v4": 0.08, "eleven_v4_turbo": 0.04, "eleven_v3": 0.08, "eleven_multilingual_v2": 0.08,
+              "eleven_flash_v2_5": 0.04, "eleven_turbo_v2_5": 0.04}
 
 
 class Trouble(Exception):
@@ -63,6 +73,11 @@ class HostedVoice:
     def __init__(self, settings=None, key=None):
         self.settings = dict(DEFAULTS, **{k: v for k, v in (settings or {}).items() if v not in (None, "")})
         self.key = key
+        #: Called for each line made: characters, credits (as they count it, or None), usd (or None), model.
+        self.on_cost = None
+        #: Asked before each line: a sentence saying why it may not be spent on, or None.
+        self.refused = None
+        self._plan, self._plan_at, self._plan_lock = None, None, threading.Lock()
 
     def _key(self):
         return (self.key or os.environ.get("ELEVENLABS_API_KEY") or "").strip()
@@ -99,13 +114,63 @@ class HostedVoice:
             if not wanted():
                 return None
 
+    def _count(self, text, headers):
+        credits = str(headers.get("character-cost") or "")
+        price = self.settings.get("usd_per_1k")
+        price = LIST_PRICE.get(self.settings["model_id"]) if price is None else float(price)
+        if self.on_cost is not None:
+            try:
+                self.on_cost(characters=len(text), credits=int(credits) if credits.isdigit() else None,
+                             usd=None if price is None else round(len(text) * price / 1000, 6),
+                             model=self.settings["model_id"])
+            except Exception as e:              # the line is paid for; let it be heard
+                logger.warning("What a line cost could not be kept: %s", e)
+
+    def plan(self, fresh=60):
+        """What this key's plan has used: {used, limit, resets, over}, or {trouble}. Asked of
+        them at most every `fresh` seconds; it waits for the answer, so not on a window's thread."""
+        with self._plan_lock:
+            now = time.monotonic()
+            if self._plan is None or now - self._plan_at >= fresh:
+                self._plan_at = now
+                try:
+                    ask = urllib.request.Request(SERVER + "/v1/user/subscription", headers={"xi-api-key": self._key()})
+                    with urllib.request.urlopen(ask, timeout=10) as answer:
+                        got = json.load(answer)
+                    over = got.get("current_overage") or {}
+                    self._plan = {"used": int(got["character_count"]), "limit": int(got["character_limit"]),
+                                  "resets": got.get("next_character_count_reset_unix"),
+                                  "over": "%s %s" % (over.get("amount"), str(over.get("currency") or "").upper())
+                                  if float(over.get("amount") or 0) else None}
+                except urllib.error.HTTPError as e:
+                    with e:
+                        self._plan = {"trouble": "This key may not read the plan (it needs User: read)."
+                                      if e.code in (401, 403) else "ElevenLabs did not say (%s)." % e.code}
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    self._plan = {"trouble": "ElevenLabs did not say (%s)." % type(e).__name__}
+            return dict(self._plan)
+
+    def plan_words(self, fresh=60):
+        """The same, as a line to read."""
+        p = self.plan(fresh)
+        if "trouble" in p:
+            return "ElevenLabs plan: " + p["trouble"]
+        words = "ElevenLabs plan: {:,} of {:,} used".format(p["used"], p["limit"])
+        if p["resets"]:
+            words += ", starts again " + time.strftime("%d %B", time.localtime(p["resets"])).lstrip("0")
+        return words + (". Over the plan so far: %s" % p["over"] if p["over"] else "") + "."
+
     def speak(self, text, wanted=lambda: True):
         """The sound of `text`, piece by piece, int16 at RATE. Raises Trouble."""
         if not self.ready:
             raise Trouble("ElevenLabs needs a key before it can speak.", 5)
+        no = self.refused and self.refused()
+        if no:
+            raise Trouble(no, 60)
         answer = self._open(text, wanted)
         if answer is None:
             return
+        self._count(text, answer.headers)
         with answer:
             odd = b""
             while wanted():

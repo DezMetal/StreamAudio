@@ -813,7 +813,9 @@ class Voice:
             except Exception as e:
                 self._say(f"[bold red]Error loading {settings_path}: {e}[/bold red]")
 
-        self.elevenlabs = hosted_voice.HostedVoice(self.settings.get('elevenlabs'))
+        #: See HostedVoice: told what each hosted line cost, and asked before one is made.
+        self.on_cost = self.refused = None
+        self.elevenlabs = self._theirs(self.settings.get('elevenlabs'))
         self._hosted_rests = 0.0        # not asked again before this, after trouble
         #: Called with a sentence when ElevenLabs cannot speak and our voice, if
         #: there is one, does instead. Once for the same trouble, not once a line.
@@ -863,6 +865,12 @@ class Voice:
         """Is ElevenLabs the voice in use?"""
         return self.settings.get('engine') == 'elevenlabs'
 
+    def _theirs(self, settings, key=None):
+        made = hosted_voice.HostedVoice(settings, key)
+        made.on_cost = lambda **cost: self.on_cost and self.on_cost(**cost)
+        made.refused = lambda: self.refused and self.refused()
+        return made
+
     def use(self, engine=None, elevenlabs=None):
         """Change whose voice it is, from the next line on, with nothing loaded again.
 
@@ -874,7 +882,7 @@ class Voice:
         if engine == 'streamaudio' and self.voice is None:
             raise ValueError("StreamAudio's own voice is not installed here")
         if elevenlabs is not None:
-            self.elevenlabs = hosted_voice.HostedVoice(elevenlabs, self.elevenlabs.key)
+            self.elevenlabs = self._theirs(elevenlabs, self.elevenlabs.key)
         if engine is not None:
             self.settings['engine'] = engine
         self._hosted_rests, self._troubled = 0.0, None

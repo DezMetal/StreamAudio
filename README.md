@@ -170,7 +170,10 @@ to start sooner), `language_code` (none: told from the words), `stability` and
   same output as ours. Nothing is written to disk.
 - When a line cannot be made there, our voice says it if it is installed, and
   `voice.on_trouble(words)` is told once.
-- What is said is sent to ElevenLabs, and uses the credits of that key.
+- What is said is sent to ElevenLabs, and uses the credits of that key. `voice.on_cost(characters,
+  credits, usd, model)` is told of each line, `usd` at their list price (`usd_per_1k` in the settings
+  changes it); `voice.refused()` may return a sentence to stop one being paid for; and
+  `voice.elevenlabs.plan()` says how much of the plan is used.
 
 ### How a line is said
 
