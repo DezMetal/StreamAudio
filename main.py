@@ -815,6 +815,9 @@ class Voice:
 
         #: See HostedVoice: told what each hosted line cost, and asked before one is made.
         self.on_cost = self.refused = None
+        #: Lines the program itself says over and over, and the folder their sound is kept in.
+        #: A hosted voice is then paid for each of them once. Nothing else is ever kept.
+        self.stock, self.stock_folder = set(), None
         self.elevenlabs = self._theirs(self.settings.get('elevenlabs'))
         self._hosted_rests = 0.0        # not asked again before this, after trouble
         #: Called with a sentence when ElevenLabs cannot speak and our voice, if
@@ -869,6 +872,7 @@ class Voice:
         made = hosted_voice.HostedVoice(settings, key)
         made.on_cost = lambda **cost: self.on_cost and self.on_cost(**cost)
         made.refused = lambda: self.refused and self.refused()
+        made.keep_in = lambda text: self.stock_folder if text.strip() in self.stock else None
         return made
 
     def use(self, engine=None, elevenlabs=None):

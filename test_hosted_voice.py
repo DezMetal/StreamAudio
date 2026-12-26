@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 D-Net Lab <https://lab.dnet.live>
 """ElevenLabs as the voice, through the real queue and a real HTTP server standing in
-for theirs. No key, no credits, nothing written to disk.
+for theirs. No key, no credits. Only a stock line is written to disk.
 
     python3 test_hosted_voice.py
 """
 import http.server
 import io
 import json
+import os
+import tempfile
 import threading
 import time
 import unittest
@@ -178,6 +180,36 @@ class Hosted(unittest.TestCase):
         self.voice.elevenlabs.plan_words()
         self.assertEqual(Theirs.plans, 1)
         self.assertIn("may not read the plan", hosted_voice.HostedVoice(key="other").plan_words())
+
+    def test_a_stock_line_is_paid_for_once_and_her_talk_is_never_kept(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.voice.stock_folder, self.voice.stock = folder, {"4 system ready"}
+            costs = []
+            self.voice.on_cost = lambda **c: costs.append(c)
+            for line in ("4 system ready", "7 hello", "4 system ready", "7 hello"):
+                self.q.enqueue(line)
+                self.assertTrue(drained(self.q))
+            self.assertEqual(numbers(), [4, 7, 4, 7])
+            self.assertEqual([a[2]["text"] for a in Theirs.asked], ["4 system ready", "7 hello", "7 hello"])
+            self.assertEqual((len(costs), len(os.listdir(folder))), (3, 1))
+            # Whole, sample for sample; and another voice is another recording.
+            self.assertEqual(os.path.getsize(os.path.join(folder, os.listdir(folder)[0])),
+                             int(Theirs.seconds * hosted_voice.RATE) * 2)
+            self.voice.use("elevenlabs", {"voice_id": "somebody-else"})
+            self.q.enqueue("4 system ready")
+            self.assertTrue(drained(self.q))
+            self.assertEqual((len(Theirs.asked), len(os.listdir(folder))), (4, 2))
+
+    def test_a_stock_line_cut_short_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as folder:
+            one = self.voice.elevenlabs
+            one.keep_in = lambda text: folder
+            said = one.speak("4 half")
+            next(said)
+            said.close()
+            left = [True, True, False]
+            list(one.speak("4 half", lambda: left.pop(0) if left else False))
+            self.assertEqual(os.listdir(folder), [])
 
     def test_changing_back_is_our_voice_from_the_next_line(self):
         self.voice.use("streamaudio")

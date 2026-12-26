@@ -167,7 +167,10 @@ to start sooner), `language_code` (none: told from the words), `stability` and
 `voice.elevenlabs.key`.
 
 - The sound is streamed in memory and played as it is made, through the same queue and the
-  same output as ours. Nothing is written to disk.
+  same output as ours. Nothing is written to disk, but for the stock lines below.
+- `voice.stock` (a set of lines) and `voice.stock_folder` are for what the program itself says
+  over and over, such as "Couldn't hear that". Each is made once per voice and played from
+  the folder after that, at no cost. Whatever is not in the set is never kept.
 - When a line cannot be made there, our voice says it if it is installed, and
   `voice.on_trouble(words)` is told once.
 - What is said is sent to ElevenLabs, and uses the credits of that key. `voice.on_cost(characters,
