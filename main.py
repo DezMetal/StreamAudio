@@ -9,23 +9,32 @@ import sys
 import time
 import sounddevice as sd
 from contextlib import contextmanager, nullcontext
-from piper import PiperVoice, SynthesisConfig
 import numpy as np
 import re
 import wave
 import io
-from audiotsm import wsola
-from audiotsm.io.array import ArrayReader, ArrayWriter
-from scipy.signal import resample
 from random import choice, uniform, randint
 import json
 import os
-from perlin_noise import PerlinNoise
 import logging
-from rich.console import Console
-from rich.panel import Panel
-from rich.progress import Progress
-from rich.syntax import Syntax
+# What makes speech on this computer. A host that ships only the hosted voice
+# (hosted_voice.py) may leave these out; then `Voice` says so if it is asked for ours.
+NOT_HERE = None
+try:
+    from piper import PiperVoice, SynthesisConfig
+    from audiotsm import wsola
+    from audiotsm.io.array import ArrayReader, ArrayWriter
+    from scipy.signal import resample
+    from perlin_noise import PerlinNoise
+except ImportError as e:
+    NOT_HERE = str(e)
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import Progress
+    from rich.syntax import Syntax
+except ImportError:             # only colours a terminal
+    Console = None
 # --- NEW IMPORTS FOR DAEMON ---
 from multiprocessing.connection import Listener, Client
 import subprocess
@@ -45,6 +54,8 @@ else:
 if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 from rvc_inference import RVC_ONNX_RATE, to_rate
+import expression
+import hosted_voice
 
 # --- HELPER FUNCTIONS ---
 def _update_settings(original, update):
@@ -57,6 +68,9 @@ def _update_settings(original, update):
 
 # --- SETTINGS ---
 DEFAULT_SETTINGS = {
+    # Whose voice: "streamaudio" (ours, made here) or "elevenlabs" (hosted_voice.py).
+    "engine": "streamaudio",
+    "elevenlabs": dict(hosted_voice.DEFAULTS),
     "model_path": os.path.join(script_dir, "models/femV1/en_US-hfc_female-medium.onnx"),
     "config_path": os.path.join(script_dir, "models/femV1/en_US-hfc_female-medium.onnx.json"),
     "start_phrases": ["initializing", "starting program", "hello", "ready", "initialize"],
@@ -77,7 +91,7 @@ DEFAULT_SETTINGS = {
     },
     "rvc": {
         "enabled": True,            # RVC enabled by default
-        "model_path": "models/miku/miku_default_rvc.onnx",  # Default to included model
+        "model_path": None,         # settings_default.json names the one that comes with this
         "index_path": None,         # Optional path to .index file for better quality
         "pitch_shift": 1,           # Slight pitch adjustment
         "pitch_method": "rmvpe",    # Pitch extraction: rmvpe (best quality, slow), pm (fastest), harvest (balanced)
@@ -194,12 +208,29 @@ def _quiet_cut(audio, rate, start, low, high):
     return low + edge + int(np.argmin(level[edge:len(level) - edge]))
 
 
-def _spoken_pieces(voice, text, go_on, say):
+def _spoken_pieces(voice, text, go_on, say, wanted=None):
     """Speak `text` as pieces of sound at `voice.output_rate`, in order.
 
     The one way live speech is made, for SpeechQueue and say_fast alike. `go_on`
     is asked before each conversion: it may wait for its turn, and False ends it.
+    `wanted` is the same question without the wait. ElevenLabs is asked only that:
+    their computer does the work, so the next line can be made while this one is.
     """
+    if voice.hosted and time.monotonic() >= voice._hosted_rests:
+        begun = False
+        try:
+            for piece in voice.elevenlabs.speak(text, wanted or go_on):
+                begun = True
+                yield piece
+            return
+        except hosted_voice.Trouble as e:
+            voice._hosted_trouble(e, say)
+            if begun:
+                return          # most of it was heard; not said twice
+    # From here on the voice is ours, and it takes no direction.
+    text = expression.plain(text)
+    if voice.voice is None or not text.strip():
+        return
     rate, out_rate = voice.voice.config.sample_rate, voice.output_rate
     fade = int(out_rate * JOIN_FADE)
     ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
@@ -384,7 +415,7 @@ class SpeechQueue:
     def __init__(self, voice_instance, headless=False, num_workers=2, on_level=None):
         self.voice = voice_instance
         self.headless = headless
-        self.console = Console() if not headless else None
+        self.console = Console() if Console and not headless else None
         self.num_workers = num_workers
         self.on_level = on_level
 
@@ -587,7 +618,8 @@ class SpeechQueue:
     def _process_sentence(self, seq_id: int, text: str):
         """Make one sentence and put its pieces in its slot as they are ready."""
         for piece in _spoken_pieces(self.voice, text,
-                                    lambda: self._my_turn(seq_id), self._say):
+                                    lambda: self._my_turn(seq_id), self._say,
+                                    lambda: self._wanted(seq_id)):
             with self._buffer_lock:
                 if seq_id not in self.audio_buffers:
                     return
@@ -665,6 +697,10 @@ class SpeechQueue:
         This uses the fast_mode path if RVC is enabled, otherwise falls back to full synthesis.
         Returns numpy array of int16 audio samples at `voice.output_rate`.
         """
+        if self.voice.hosted:
+            interruptions = self._interruptions
+            return self.voice._whole(text, lambda: self._interruptions == interruptions)
+        text = expression.plain(text)
         # Use the fast path which already handles RVC
         use_fast = (
             self.voice._rvc_settings.get('fast_mode', False)
@@ -760,14 +796,16 @@ class Voice:
         _say(getattr(self, "console", None), getattr(self, "headless", False), text, level)
 
     def __init__(self, settings_path="settings.json", headless=False):
-        self.console = Console()
-        self.headless = headless
+        self.console = Console() if Console else None
+        self.headless = headless or Console is None
         # A DEEP copy. A shallow one shared the nested `piper` and `dynamics`
         # dicts between every Voice in a process, and _update_settings writes
         # into them in place: the second voice loaded (a talk-room guest)
         # rewrote the first one's speed and noise for good (2026-12-13).
         self.settings = copy.deepcopy(DEFAULT_SETTINGS)
-        if os.path.exists(settings_path):
+        if isinstance(settings_path, dict):         # a host that keeps its own settings
+            self.settings = _update_settings(self.settings, copy.deepcopy(settings_path))
+        elif os.path.exists(settings_path):
             try:
                 with open(settings_path, 'r') as f:
                     self.settings = _update_settings(self.settings, json.load(f))
@@ -775,7 +813,13 @@ class Voice:
             except Exception as e:
                 self._say(f"[bold red]Error loading {settings_path}: {e}[/bold red]")
 
-        self.dynamics_generator = DynamicsGenerator(self.settings['dynamics'], seed=1) # Use a fixed seed for deterministic tests
+        self.elevenlabs = hosted_voice.HostedVoice(self.settings.get('elevenlabs'))
+        self._hosted_rests = 0.0        # not asked again before this, after trouble
+        #: Called with a sentence when ElevenLabs cannot speak and our voice, if
+        #: there is one, does instead. Once for the same trouble, not once a line.
+        self.on_trouble = None
+        self._troubled = None
+        self.dynamics_generator = None if NOT_HERE else DynamicsGenerator(self.settings['dynamics'], seed=1) # Use a fixed seed for deterministic tests
         self._interrupted = False
 
         # The one output stream, held between utterances. See IDLE_STREAM_SECONDS.
@@ -787,8 +831,17 @@ class Voice:
 
         self._say("[cyan]Initializing TTS model...[/cyan]")
         start_time = time.time()
-        self.voice = PiperVoice.load(self.settings['model_path'], self.settings['config_path'])
-        self._say(f"[green]✔ Model loaded in {time.time() - start_time:.2f} seconds.[/green]")
+        #: Our voice. None where it is not installed, which only ElevenLabs can do without.
+        self.voice = None
+        try:
+            if NOT_HERE:
+                raise RuntimeError("our own voice is not installed here (%s)" % NOT_HERE)
+            self.voice = PiperVoice.load(self.settings['model_path'], self.settings['config_path'])
+            self._say(f"[green]✔ Model loaded in {time.time() - start_time:.2f} seconds.[/green]")
+        except Exception as e:
+            if not self.hosted:
+                raise
+            self._say(f"[yellow]Only ElevenLabs can speak: {e}[/yellow]")
 
         # RVC voice converter - initialized in background to avoid blocking startup
         self.rvc_converter = None
@@ -800,10 +853,47 @@ class Voice:
         self._pace = 0.8
 
         # Start background RVC initialization if enabled
-        if self._rvc_settings.get('enabled') and self._rvc_settings.get('model_path'):
+        if self.voice is not None and self._rvc_settings.get('enabled') and self._rvc_settings.get('model_path'):
             self._say("[cyan]RVC voice conversion enabled - loading in background...[/cyan]")
             self._rvc_init_thread = threading.Thread(target=self._init_rvc_background, daemon=True)
             self._rvc_init_thread.start()
+
+    @property
+    def hosted(self):
+        """Is ElevenLabs the voice in use?"""
+        return self.settings.get('engine') == 'elevenlabs'
+
+    def use(self, engine=None, elevenlabs=None):
+        """Change whose voice it is, from the next line on, with nothing loaded again.
+
+        `elevenlabs`: any of hosted_voice.DEFAULTS. A host with a SpeechQueue calls
+        its interrupt() first, so no line is left half in one voice.
+        """
+        if engine is not None and engine not in ('streamaudio', 'elevenlabs'):
+            raise ValueError("no voice engine called %r" % (engine,))
+        if engine == 'streamaudio' and self.voice is None:
+            raise ValueError("StreamAudio's own voice is not installed here")
+        if elevenlabs is not None:
+            self.elevenlabs = hosted_voice.HostedVoice(elevenlabs, self.elevenlabs.key)
+        if engine is not None:
+            self.settings['engine'] = engine
+        self._hosted_rests, self._troubled = 0.0, None
+
+    def _hosted_trouble(self, trouble, say):
+        self._hosted_rests = time.monotonic() + trouble.rest
+        say(f"[yellow]{trouble}[/yellow]")
+        if str(trouble) != self._troubled:
+            self._troubled = str(trouble)
+            if self.on_trouble is not None:
+                try:
+                    self.on_trouble(str(trouble))
+                except Exception as e:
+                    logger.debug("on_trouble failed: %s", e)
+
+    def _whole(self, text, go_on):
+        """All of `text` as one sound, or None: cut off, or nothing to say."""
+        pieces = list(_spoken_pieces(self, text, go_on, self._say))
+        return np.concatenate(pieces) if pieces and go_on() else None
 
     @property
     def converting(self):
@@ -818,7 +908,10 @@ class Voice:
         down to Piper's 22050, which threw away everything above 11 kHz and left
         her sounding muffled (operator, by ear, 2026-12-19). Known from the
         settings, so it is the same before the converter has loaded.
+        While ElevenLabs speaks it is theirs, for a line of ours in between as well.
         """
+        if self.hosted or self.voice is None:
+            return hosted_voice.RATE
         rvc = self._rvc_settings
         if rvc.get('enabled') and str(rvc.get('model_path') or '').lower().endswith('.onnx'):
             return RVC_ONNX_RATE
@@ -1085,9 +1178,9 @@ class Voice:
         # Fast mode: bypass dynamics when RVC is ready and fast_mode is enabled
         # Only use fast path for simple speech (no special tags)
         use_fast = (
-            self._rvc_settings.get('fast_mode', False)
-            and self.rvc_converter is not None
-            and self._rvc_ready
+            (self.hosted or (self._rvc_settings.get('fast_mode', False)
+                             and self.rvc_converter is not None
+                             and self._rvc_ready))
             and speak_flag
             and not re.search(r'\[(save|bytes|speak|file)[=\]]', text, re.IGNORECASE)
         )
@@ -1121,6 +1214,17 @@ class Voice:
                     return ""
             return ""
         text = re.sub(file_pattern, _replace_file_tag, text, flags=re.IGNORECASE)
+
+        if self.hosted:
+            sound = self._whole(text, lambda: not self._interrupted)
+            if sound is None:
+                return None
+            if speak_flag:
+                with self._speaking_stream(self.output_rate) as st:
+                    if st:
+                        st.write(sound)
+            return self._hand_over(sound, self.output_rate, save_path_flag, return_bytes_flag)
+        text = expression.plain(text)
 
         processed_text = self.dynamics_generator.process(text)
         if not self.headless:
@@ -1199,14 +1303,17 @@ class Voice:
                 if st:
                     st.write(final_audio)
 
-        if save_path_flag and not self._interrupted:
-                with wave.open(save_path_flag, 'wb') as wf:
-                    wf.setnchannels(channels); wf.setsampwidth(2); wf.setframerate(sample_rate)
-                    wf.writeframes(final_audio.tobytes())
-                self._say(f"[bold green]Audio saved to {save_path_flag}[/bold green]")
+        return self._hand_over(final_audio, sample_rate, save_path_flag, return_bytes_flag)
 
-        if return_bytes_flag and not self._interrupted:
-            return self._write_wav_to_buffer(final_audio, sample_rate, channels)
+    def _hand_over(self, audio, sample_rate, save_path, as_bytes, channels=1):
+        """What a line asked for with [save=...] or [bytes]."""
+        if save_path and not self._interrupted:
+            with wave.open(save_path, 'wb') as wf:
+                wf.setnchannels(channels); wf.setsampwidth(2); wf.setframerate(sample_rate)
+                wf.writeframes(audio.tobytes())
+            self._say(f"[bold green]Audio saved to {save_path}[/bold green]")
+        if as_bytes and not self._interrupted:
+            return self._write_wav_to_buffer(audio, sample_rate, channels)
         return None
 
 # #############################################################################

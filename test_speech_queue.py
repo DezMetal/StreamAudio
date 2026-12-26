@@ -73,7 +73,7 @@ class Converter:
 
 def make(cost=0.0):
     voice = sa.Voice.__new__(sa.Voice)
-    voice.settings = {"piper": {}, "rvc": {}}
+    voice.settings, voice._hosted_rests = {"piper": {}, "rvc": {}}, 0.0
     voice._pace = 0.8
     voice.headless, voice.console, voice.voice = True, None, Piper()
     voice.rvc_converter, voice._rvc_ready = Converter(cost), True

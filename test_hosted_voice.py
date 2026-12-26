@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 D-Net Lab <https://lab.dnet.live>
+"""ElevenLabs as the voice, through the real queue and a real HTTP server standing in
+for theirs. No key, no credits, nothing written to disk.
+
+    python3 test_hosted_voice.py
+"""
+import http.server
+import io
+import json
+import threading
+import time
+import unittest
+import wave
+
+import numpy as np
+
+import hosted_voice
+import main as sa
+from test_speech_queue import Piper, Speakers, drained, make, numbers
+
+
+class Theirs(http.server.BaseHTTPRequestHandler):
+    """Says the first number in the text, as sound, a tenth of a second at a time."""
+    protocol_version = "HTTP/1.1"
+    asked, fail, slow, seconds, gone = [], None, 0.0, 0.5, 0
+
+    def log_message(self, *_): pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        Theirs.asked.append((self.path, self.headers.get("xi-api-key"), body, time.perf_counter()))
+        if Theirs.fail:
+            code, detail = Theirs.fail.pop(0) if isinstance(Theirs.fail, list) else Theirs.fail
+            said = json.dumps({"detail": detail}).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(said)))
+            self.end_headers()
+            self.wfile.write(said)
+            return
+        n = int("".join(c for c in body["text"] if c.isdigit()) or 1)
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        try:
+            left = int(Theirs.seconds * hosted_voice.RATE)
+            while left > 0:
+                # An odd number of bytes, so a sample is split between two pieces.
+                part = np.full(min(left, 2400), n * 100, "<i2").tobytes()
+                for bit in (part[:4001], part[4001:]):
+                    if bit:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(bit), bit))
+                        self.wfile.flush()
+                left -= 2400
+                time.sleep(Theirs.slow)
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            Theirs.gone += 1
+
+
+class Hosted(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Theirs)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self._was = (hosted_voice.SERVER, sa.sd.OutputStream, sa._synth_config)
+        hosted_voice.SERVER = "http://127.0.0.1:%d" % self.server.server_port
+        sa.sd.OutputStream, sa._synth_config = Speakers, lambda _s: None
+        Theirs.asked, Theirs.fail, Theirs.slow, Theirs.seconds, Theirs.gone = [], None, 0.0, 0.5, 0
+        Speakers.heard = []
+        self.q, self.voice = make()
+        self.voice.settings["engine"] = "elevenlabs"
+        self.voice.elevenlabs = hosted_voice.HostedVoice(key="a-test-key")
+        self.voice._hosted_rests, self.voice._troubled, self.voice.on_trouble = 0.0, None, None
+        self.told = []
+        self.voice.on_trouble = self.told.append
+
+    def tearDown(self):
+        self.q.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        hosted_voice.SERVER, sa.sd.OutputStream, sa._synth_config = self._was
+
+    def test_lines_are_heard_in_order_with_their_directions_sent(self):
+        for t in ("[shy] 1 one", "2 two", "3 three"):
+            self.q.enqueue(t)
+        self.assertTrue(drained(self.q))
+        self.assertEqual(numbers(), [1, 2, 3])
+        self.assertEqual(Speakers.rate_opened, hosted_voice.RATE)
+        path, key, body, _ = next(a for a in Theirs.asked if "1 one" in a[2]["text"])
+        self.assertEqual((key, body["text"], body["model_id"]), ("a-test-key", "[shy] 1 one", "eleven_v4"))
+        self.assertIn("/v1/text-to-speech/UiDW9qKjB9LaJDdoINsZ/stream?output_format=pcm_24000", path)
+        heard = np.concatenate([d for _b, _e, d in Speakers.heard])
+        self.assertEqual(set(heard.tolist()), {100, 200, 300}, "a sample split between two pieces was lost")
+
+    def test_it_is_heard_while_the_rest_is_still_being_made(self):
+        Theirs.seconds, Theirs.slow = 1.0, 0.1
+        self.q.enqueue("7 a long line")
+        self.assertTrue(drained(self.q))
+        self.assertLess(Speakers.heard[0][0] - Theirs.asked[0][3], 0.6, "it waited for the whole line")
+
+    def test_the_next_line_is_made_while_this_one_is(self):
+        Theirs.seconds, Theirs.slow = 1.0, 0.1
+        self.q.enqueue("1 a")
+        self.q.enqueue("2 b")
+        self.assertTrue(drained(self.q))
+        self.assertLess(Theirs.asked[1][3] - Theirs.asked[0][3], 0.5)
+        self.assertEqual(numbers(), [1, 2])
+
+    def test_a_line_they_cannot_make_is_said_in_our_voice_and_said_why_once(self):
+        Theirs.fail = (401, {"status": "invalid_api_key", "message": "Invalid API key"})
+        self.q.enqueue("[whispers] 4 0.3")
+        self.q.enqueue("5 0.3")             # Piper's stand-in takes "<number> <seconds>" and nothing else
+        self.assertTrue(drained(self.q))
+        self.assertEqual(numbers(), [4, 5])
+        self.assertEqual(self.told, ["ElevenLabs did not accept the key. Invalid API key"])
+
+    def test_a_busy_key_is_asked_once_more(self):
+        Theirs.fail = [(429, {"status": "too_many_concurrent_requests"})]
+        self.q.enqueue("6 x")
+        self.assertTrue(drained(self.q))
+        self.assertEqual((numbers(), self.told, len(Theirs.asked)), ([6], [], 2))
+
+    def test_stopping_ends_it_there_and_the_next_line_is_heard(self):
+        Theirs.seconds, Theirs.slow = 8.0, 0.05
+        self.q.enqueue("8 long")
+        time.sleep(0.5)
+        self.q.interrupt()
+        Theirs.seconds = 0.3
+        self.q.enqueue("9 next")
+        self.assertTrue(drained(self.q))
+        self.assertEqual(numbers(), [8, 9])
+        time.sleep(0.4)
+        self.assertGreaterEqual(Theirs.gone, 1, "a stopped line went on being made, and paid for")
+
+    def test_the_whole_sound_for_a_web_page_and_for_another_program(self):
+        self.assertEqual(set(self.q._synthesize_to_buffer("3 x").tolist()), {300})
+        with wave.open(io.BytesIO(self.voice.say("[sad] 2 x [bytes]", speak_override=False))) as w:
+            self.assertEqual((w.getframerate(), w.getnframes()), (hosted_voice.RATE, int(0.5 * hosted_voice.RATE)))
+        self.assertNotIn("bytes", Theirs.asked[-1][2]["text"])
+        self.assertEqual(Speakers.heard, [])
+
+    def test_a_host_can_give_its_settings_without_a_file(self):
+        mine = {"engine": "elevenlabs", "model_path": "nowhere", "elevenlabs": {"voice_id": "v"}}
+        voice = sa.Voice(mine, headless=True)
+        voice.settings["elevenlabs"]["voice_id"] = "w"
+        self.assertEqual((voice.hosted, voice.voice, voice.elevenlabs.settings["voice_id"]), (True, None, "v"))
+        self.assertEqual(mine["elevenlabs"]["voice_id"], "v", "the host's own settings were written into")
+
+    def test_changing_back_is_our_voice_from_the_next_line(self):
+        self.voice.use("streamaudio")
+        self.q.enqueue("[laughs] 5 0.3")
+        self.assertTrue(drained(self.q))
+        self.assertEqual((numbers(), Theirs.asked), ([5], []))
+        self.voice.voice = None
+        self.assertRaises(ValueError, self.voice.use, "streamaudio")
+
+    def test_without_our_voice_installed_it_still_speaks_and_a_failure_is_only_told(self):
+        self.voice.voice = None
+        self.q.enqueue("2 x")
+        self.assertTrue(drained(self.q))
+        self.assertEqual(numbers(), [2])
+        self.voice.elevenlabs.key = ""
+        self.q.enqueue("3 x")
+        self.assertTrue(drained(self.q))
+        self.assertEqual((numbers(), len(self.told)), ([2], 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

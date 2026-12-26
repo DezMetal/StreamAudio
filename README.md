@@ -151,6 +151,34 @@ To customize the voice's behavior, create a `settings.json` file in the same dir
 }
 ```
 
+### Whose voice: ours or ElevenLabs
+
+Our own voice is the default. Somebody with an ElevenLabs key can switch to theirs, and
+back, from one line to the next, with nothing loaded again:
+
+```python
+voice.use("elevenlabs")         # settings "engine"; the key is ELEVENLABS_API_KEY
+voice.use("streamaudio")
+```
+
+`elevenlabs` in the settings holds `voice_id`, `model_id` (`eleven_v4`, or `eleven_v4_turbo`
+to start sooner), `language_code` (none: told from the words), `stability` and
+`similarity_boost`. The key is never kept in a settings file: set the variable, or
+`voice.elevenlabs.key`.
+
+- The sound is streamed in memory and played as it is made, through the same queue and the
+  same output as ours. Nothing is written to disk.
+- When a line cannot be made there, our voice says it if it is installed, and
+  `voice.on_trouble(words)` is told once.
+- What is said is sent to ElevenLabs, and uses the credits of that key.
+
+### How a line is said
+
+`[shy] you could just say hello` carries a way of speaking. ElevenLabs acts on it; our voice
+leaves it out. It is never read aloud, and never shown: anything that displays the words uses
+`expression.plain(text)`, and a clean-up before speech goes through
+`expression.kept_through(text, clean)`. `expression.FOR_THE_MIND` tells a model it may do this.
+
 ### Key Dynamic Settings
 
 - **`noise_step`**: Controls how quickly the procedural dynamics change. A lower value creates slower, more gradual shifts.
