@@ -56,6 +56,7 @@ if script_dir not in sys.path:
 from rvc_inference import RVC_ONNX_RATE, to_rate
 import expression
 import hosted_voice
+import stock_lines
 
 # --- HELPER FUNCTIONS ---
 def _update_settings(original, update):
@@ -215,19 +216,54 @@ def _spoken_pieces(voice, text, go_on, say, wanted=None):
     is asked before each conversion: it may wait for its turn, and False ends it.
     `wanted` is the same question without the wait. ElevenLabs is asked only that:
     their computer does the work, so the next line can be made while this one is.
+
+    What the program says over and over is played from its recording (stock_lines.py).
     """
+    at = voice.kept_at(text)
+    sound = stock_lines.played(at) if at else None
+    if sound is not None:
+        for i in range(0, len(sound), voice.output_rate // 10):
+            if not (wanted or go_on)():
+                return
+            yield sound[i:i + voice.output_rate // 10]
+        if stock_lines.old(at, voice.stock_days):
+            voice.make_again(text)
+        return
+    yield from _made_pieces(voice, text, go_on, say, wanted, at)
+
+
+def _made_pieces(voice, text, go_on, say, wanted=None, at=None):
+    """The sound of `text`, made now. Kept at `at` if every bit of it was made, in the voice it is kept as."""
+    whole, still = [], wanted or go_on
     if voice.hosted and time.monotonic() >= voice._hosted_rests:
         begun = False
         try:
-            for piece in voice.elevenlabs.speak(text, wanted or go_on):
+            for piece in voice.elevenlabs.speak(text, still):
                 begun = True
+                if at:
+                    whole.append(piece)
                 yield piece
+            if whole and still():
+                stock_lines.keep(at, np.concatenate(whole))
             return
         except hosted_voice.Trouble as e:
             voice._hosted_trouble(e, say)
             if begun:
                 return          # most of it was heard; not said twice
-    # From here on the voice is ours, and it takes no direction.
+    hers, plain = not voice.hosted, voice._plain
+    voice._need_converter(still)
+    for piece in _our_pieces(voice, text, go_on, say):
+        if at and hers:
+            whole.append(piece)
+        yield piece
+    # Never one with the plain voice in it: the converter was not up yet, or failed.
+    if whole and still() and voice._plain == plain and voice.converting == voice._converts:
+        stock_lines.keep(at, np.concatenate(whole))
+
+
+def _our_pieces(voice, text, go_on, say):
+    """`text` in our own voice."""
+    # It takes no direction.
     text = expression.plain(text)
     if voice.voice is None or not text.strip():
         return
@@ -242,6 +278,7 @@ def _spoken_pieces(voice, text, go_on, say, wanted=None):
         if not voice.converting:
             if not go_on():
                 return
+            voice._plain += voice._converts
             yield to_rate(audio, rate, out_rate)
             continue
 
@@ -815,9 +852,9 @@ class Voice:
 
         #: See HostedVoice: told what each hosted line cost, and asked before one is made.
         self.on_cost = self.refused = None
-        #: Lines the program itself says over and over, and the folder their sound is kept in.
-        #: A hosted voice is then paid for each of them once. Nothing else is ever kept.
-        self.stock, self.stock_folder = set(), None
+        #: Lines the program itself says over and over, and the folder their recordings are
+        #: kept in (stock_lines.py), whoever the voice is. Nothing else is ever kept.
+        self.stock, self.stock_folder, self.stock_days = set(), None, stock_lines.REFRESH_DAYS
         self.elevenlabs = self._theirs(self.settings.get('elevenlabs'))
         self._hosted_rests = 0.0        # not asked again before this, after trouble
         #: Called with a sentence when ElevenLabs cannot speak and our voice, if
@@ -852,16 +889,102 @@ class Voice:
         self.rvc_converter = None
         self._rvc_settings = self.settings.get('rvc', {})
         self._rvc_ready = False
-        self._rvc_init_thread = None
         self._rvc_ready_callback = None
         # Seconds of conversion per second of speech, learned as she speaks.
         self._pace = 0.8
 
-        # Start background RVC initialization if enabled
-        if self.voice is not None and self._rvc_settings.get('enabled') and self._rvc_settings.get('model_path'):
-            self._say("[cyan]RVC voice conversion enabled - loading in background...[/cyan]")
-            self._rvc_init_thread = threading.Thread(target=self._init_rvc_background, daemon=True)
-            self._rvc_init_thread.start()
+        # Loaded now only if this is the voice in use: it is over a gigabyte, and it sat
+        # there unused all day while ElevenLabs spoke (2026-12-26).
+        if not self.hosted:
+            self._need_converter()
+
+    # Seen by voices made without __init__ too (the tests' stand-ins).
+    stock, stock_folder, stock_days = frozenset(), None, stock_lines.REFRESH_DAYS
+    _plain = 0                      # times something was said without the converter it should have had
+    _rvc_init_thread = _rvc_ready_callback = None
+    _again, _again_lock = None, threading.Lock()
+
+    @property
+    def _converts(self):
+        """Is our voice meant to go through the converter?"""
+        return bool(self._rvc_settings.get('enabled') and self._rvc_settings.get('model_path'))
+
+    def _need_converter(self, wanted=None):
+        """Load the converter if our voice needs it and it is not here. With `wanted`, wait for
+        one that was not loaded at the start, so she is not heard in another voice."""
+        if self.voice is None or not self._converts or self._rvc_ready:
+            return
+        with self._again_lock:
+            first = self._rvc_init_thread is None
+            if first:
+                self._say("[cyan]RVC voice conversion enabled - loading in background...[/cyan]")
+                self._waits = wanted is not None
+                self._rvc_init_thread = threading.Thread(target=self._init_rvc_background, daemon=True)
+                self._rvc_init_thread.start()
+        while wanted and self._waits and not self._rvc_ready and self._rvc_init_thread.is_alive() and wanted():
+            self._rvc_init_thread.join(0.05)
+
+    def kept_at(self, text):
+        """Where the recording of a repeated line is, in this voice as it is set now. None for all other talk."""
+        text = text.strip()
+        if not self.stock_folder or text not in self.stock:
+            return None
+        if self.hosted:
+            same = self.elevenlabs.sounds_like(text)
+        else:
+            s, r = self.settings, self._rvc_settings
+            same = [expression.plain(text), self.output_rate, str(s.get('model_path')), s.get('piper'),
+                    [r.get(k) for k in ('model_path', 'pitch_shift', 'index_path', 'index_rate', 'protect')]
+                    if self._converts else None]
+        return stock_lines.path(self.stock_folder, same)
+
+    def prepare(self, lines):
+        """Repeated lines known beforehand. Those with no recording yet are made while
+        nothing is being said, so the first time is at once too."""
+        for text in lines:
+            text = str(text).strip()
+            if text:
+                self.stock.add(text)
+                at = self.kept_at(text)
+                if at and not at.exists():
+                    self.make_again(text)
+
+    def make_again(self, text):
+        """Make the recording of a repeated line, once she has stopped talking."""
+        with self._again_lock:
+            if self._again is None:
+                self._again, self._tried = queue.Queue(), set()
+                threading.Thread(target=self._make_again, daemon=True, name="repeated lines").start()
+        at = self.kept_at(text)
+        if at and at not in self._tried:        # one that fails is tried again by the next run of the program
+            self._tried.add(at)
+            self._again.put((text, at))
+
+    def _make_again(self):
+        while True:
+            text, at = self._again.get()
+            quiet = 0
+            while quiet < 4:                    # two seconds with nobody speaking
+                time.sleep(0.5)
+                quiet = 0 if self._stream_users else quiet + 1
+            if at != self.kept_at(text):        # the voice has been changed since
+                continue
+            try:
+                if self.hosted:                 # refused or out of reach, it is not made in another voice
+                    sound = list(self.elevenlabs.speak(text))
+                else:
+                    self._need_converter()
+                    if self._rvc_init_thread is not None:
+                        self._rvc_init_thread.join()
+                    before = self._plain
+                    sound = list(_our_pieces(self, text, lambda: True, self._say))
+                    if self._plain != before or self.converting != self._converts:
+                        continue
+                if sound:
+                    stock_lines.keep(at, np.concatenate(sound))
+                    self._tried.discard(at)
+            except Exception as e:
+                logger.warning("A repeated line could not be recorded: %s", e)
 
     @property
     def hosted(self):
@@ -872,7 +995,6 @@ class Voice:
         made = hosted_voice.HostedVoice(settings, key)
         made.on_cost = lambda **cost: self.on_cost and self.on_cost(**cost)
         made.refused = lambda: self.refused and self.refused()
-        made.keep_in = lambda text: self.stock_folder if text.strip() in self.stock else None
         return made
 
     def use(self, engine=None, elevenlabs=None):
@@ -889,6 +1011,10 @@ class Voice:
             self.elevenlabs = self._theirs(elevenlabs, self.elevenlabs.key)
         if engine is not None:
             self.settings['engine'] = engine
+        if not self.hosted:
+            self._need_converter(lambda: False)     # the next line waits for it
+        elif self._rvc_ready:                       # not used now, and over a gigabyte
+            self.rvc_converter, self._rvc_ready, self._rvc_init_thread = None, False, None
         self._hosted_rests, self._troubled = 0.0, None
 
     def _hosted_trouble(self, trouble, say):
@@ -943,6 +1069,7 @@ class Voice:
                 return to_rate(self.rvc_converter.convert(audio, rate), rate, out_rate)
             except Exception as e:
                 say(f"[yellow]RVC conversion failed: {e}[/yellow]")
+        self._plain += self._converts
         return to_rate(audio, rate, out_rate)
 
     def set_rvc_ready_callback(self, callback):

@@ -13,11 +13,9 @@ once. No SDK and no MCP: a tool call hands over a finished file, too late for ta
 The key is the person's own (ELEVENLABS_API_KEY, or `key` set by the host). It is never
 kept in a settings file here. What is said goes to ElevenLabs to be spoken.
 
-Sound is never written to disk, with one exception the host has to ask for: a stock line,
-one the program itself says over and over ("Couldn't hear that"), is kept the first time
-and played from there after that, so it is paid for once. See `keep_in`.
+Sound is never written to disk here. What the program itself says over and over is kept
+for every voice alike by the caller (stock_lines.py), so it is paid for once.
 """
-import hashlib
 import http.client
 import json
 import logging
@@ -27,13 +25,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-KEPT_AT_MOST = 200              # stock lines kept; the one longest unused goes first
 RATE = 24000                    # raw sound above this needs one of their larger plans
 SERVER = "https://api.elevenlabs.io"
 
@@ -85,8 +81,6 @@ class HostedVoice:
         self.on_cost = None
         #: Asked before each line: a sentence saying why it may not be spent on, or None.
         self.refused = None
-        #: Asked with each line: the folder to keep its sound in if it is a stock line, else None.
-        self.keep_in = None
         self._plan, self._plan_at, self._plan_lock = None, None, threading.Lock()
 
     def _key(self):
@@ -170,44 +164,13 @@ class HostedVoice:
             words += ", starts again " + time.strftime("%d %B", time.localtime(p["resets"])).lstrip("0")
         return words + (". Over the plan so far: %s" % p["over"] if p["over"] else "") + "."
 
-    def _kept_as(self, text):
-        """Where a stock line's sound is, in this voice as it is set now. None for all other talk."""
-        folder = self.keep_in and self.keep_in(text)
-        if not folder:
-            return None
+    def sounds_like(self, text):
+        """All that decides how a line sounds: the same list, the same recording."""
         s = self.settings
-        same = json.dumps([text, RATE] + [s.get(k) for k in ("voice_id", "model_id", "language_code",
-                                                             "stability", "similarity_boost")])
-        return Path(folder) / (hashlib.sha256(same.encode("utf-8")).hexdigest()[:32] + ".pcm")
-
-    def _keep(self, path, sound):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            part = path.with_suffix(".%d.part" % threading.get_ident())
-            part.write_bytes(sound)
-            os.replace(part, path)
-            for old in sorted(path.parent.glob("*.pcm"), key=lambda p: p.stat().st_mtime)[:-KEPT_AT_MOST]:
-                old.unlink()
-        except OSError as e:                    # it was heard; it will be paid for again
-            logger.warning("A stock line could not be kept, so it costs again next time: %s", e)
+        return [text, RATE] + [s.get(k) for k in ("voice_id", "model_id", "language_code", "stability", "similarity_boost")]
 
     def speak(self, text, wanted=lambda: True):
         """The sound of `text`, piece by piece, int16 at RATE. Raises Trouble."""
-        path = self._kept_as(text)
-        try:
-            sound = path.read_bytes() if path else b""
-        except OSError:
-            sound = b""
-        if sound:
-            try:
-                os.utime(path)
-            except OSError:
-                pass
-            for at in range(0, len(sound), RATE // 5):
-                if not wanted():
-                    return
-                yield np.frombuffer(sound[at:at + RATE // 5], dtype="<i2").astype(np.int16)
-            return
         if not self.ready:
             raise Trouble("ElevenLabs needs a key before it can speak.", 5)
         no = self.refused and self.refused()
@@ -217,7 +180,6 @@ class HostedVoice:
         if answer is None:
             return
         self._count(text, answer.headers)
-        heard = bytearray()
         with answer:
             odd = b""
             while wanted():
@@ -226,11 +188,7 @@ class HostedVoice:
                 except (OSError, ValueError, http.client.HTTPException) as e:
                     raise Trouble("The sound from ElevenLabs stopped part way (%s)." % e)
                 if not data:
-                    if path and heard:
-                        self._keep(path, bytes(heard[:len(heard) // 2 * 2]))
                     return
-                if path:
-                    heard += data
                 data = odd + data
                 odd = data[len(data) // 2 * 2:]
                 if len(data) > 1:

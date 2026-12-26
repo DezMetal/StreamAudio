@@ -167,10 +167,7 @@ to start sooner), `language_code` (none: told from the words), `stability` and
 `voice.elevenlabs.key`.
 
 - The sound is streamed in memory and played as it is made, through the same queue and the
-  same output as ours. Nothing is written to disk, but for the stock lines below.
-- `voice.stock` (a set of lines) and `voice.stock_folder` are for what the program itself says
-  over and over, such as "Couldn't hear that". Each is made once per voice and played from
-  the folder after that, at no cost. Whatever is not in the set is never kept.
+  same output as ours. Nothing is written to disk, but for the repeated lines below.
 - When a line cannot be made there, our voice says it if it is installed, and
   `voice.on_trouble(words)` is told once.
 - What is said is sent to ElevenLabs, and uses the credits of that key. `voice.on_cost(characters,
@@ -193,9 +190,24 @@ leaves it out. It is never read aloud, and never shown: anything that displays t
 - **`scale_range`**: The maximum possible speed variation (e.g., `[0.85, 1.25]`).
 - **`scale_deviation`**: The volatility of the speed within its range (0.0 to 1.0). A lower value results in a more monotonous speed.
 
+### Repeated lines
+
+What a program says over and over ("One moment") is made once and played from its recording
+after that, at once, whoever the voice is: ours or a hosted one, each has its own recordings.
+
+```python
+voice.stock_folder = "recordings"
+voice.prepare(["One moment.", "Got it."])   # made now, while nothing is being said
+voice.stock.add("Still going.")             # made the first time it is said
+```
+
+A recording older than `voice.stock_days` (5; 0 for never) is still played, and made again
+afterwards. Whatever is not in `voice.stock` is never kept.
+
 ### RVC Voice Conversion Settings
 
-Enable RVC to transform the base Piper voice into any custom voice. Add this to your `settings.json`:
+Enable RVC to transform the base Piper voice into any custom voice. It takes over a gigabyte of memory, so it
+is loaded only when ours is the voice in use. Add this to your `settings.json`:
 
 ```json
 {

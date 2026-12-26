@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 D-Net Lab <https://lab.dnet.live>
 """ElevenLabs as the voice, through the real queue and a real HTTP server standing in
-for theirs. No key, no credits. Only a stock line is written to disk.
+for theirs. No key, no credits. Only a repeated line is written to disk.
 
     python3 test_hosted_voice.py
 """
@@ -19,7 +19,7 @@ import numpy as np
 
 import hosted_voice
 import main as sa
-from test_speech_queue import Piper, Speakers, drained, make, numbers
+from test_speech_queue import Converter, Piper, Speakers, drained, make, numbers
 
 
 class Theirs(http.server.BaseHTTPRequestHandler):
@@ -202,14 +202,68 @@ class Hosted(unittest.TestCase):
 
     def test_a_stock_line_cut_short_is_not_kept(self):
         with tempfile.TemporaryDirectory() as folder:
-            one = self.voice.elevenlabs
-            one.keep_in = lambda text: folder
-            said = one.speak("4 half")
+            self.voice.stock_folder, self.voice.stock = folder, {"4 half"}
+            said = sa._spoken_pieces(self.voice, "4 half", lambda: True, print)
             next(said)
             said.close()
             left = [True, True, False]
-            list(one.speak("4 half", lambda: left.pop(0) if left else False))
+            list(sa._spoken_pieces(self.voice, "4 half", lambda: left.pop(0) if left else False, print))
             self.assertEqual(os.listdir(folder), [])
+
+    def test_our_own_voice_keeps_its_repeated_lines_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.voice.use("streamaudio")
+            self.voice.stock_folder, self.voice.stock = folder, {"4 0.5"}
+            made = self.voice.rvc_converter.given
+            for line in ("4 0.5", "7 0.5", "4 0.5"):
+                self.q.enqueue(line)
+                self.assertTrue(drained(self.q))
+            self.assertEqual((numbers(), len(os.listdir(folder)), Theirs.asked), ([4, 7, 4], 1, []))
+            self.assertAlmostEqual(sum(made), 1.0, delta=0.4)        # twice half a second, not three times
+            # Without its converter it is another sound, and never takes the recording's place.
+            self.voice.stock.add("5 0.5")
+            self.voice.rvc_converter.convert = lambda *a, **k: 1 / 0
+            self.q.enqueue("5 0.5")
+            self.assertTrue(drained(self.q))
+            self.assertEqual((5 in numbers(), len(os.listdir(folder))), (True, 1))
+
+    def test_an_old_recording_is_played_at_once_and_made_again_after(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.voice.stock_folder, self.voice.stock = folder, set()
+            self.voice.prepare(["4 hello"])                 # before anybody says it
+            at, end = self.voice.kept_at("4 hello"), time.time() + 8
+            while not at.exists() and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual((at.exists(), len(Theirs.asked), numbers()), (True, 1, []))
+            long_ago = time.time() - 6 * 86400
+            os.utime(at, (long_ago, long_ago))
+            self.q.enqueue("4 hello")
+            self.assertTrue(drained(self.q))
+            self.assertEqual((numbers(), len(Theirs.asked)), ([4], 1))
+            end = time.time() + 8
+            while len(Theirs.asked) < 2 and time.time() < end:
+                time.sleep(0.05)
+            time.sleep(0.4)
+            self.assertEqual(len(Theirs.asked), 2)
+            self.assertGreater(at.stat().st_mtime, time.time() - 60)
+
+    def test_the_converter_is_not_loaded_while_theirs_is_the_voice(self):
+        loads = []
+
+        def load():
+            loads.append(1)
+            self.voice.rvc_converter, self.voice._rvc_ready = Converter(), True
+        self.voice._init_rvc_background = load
+        self.voice.use("elevenlabs")
+        self.assertIsNone(self.voice.rvc_converter)
+        self.q.enqueue("2 x")
+        self.assertTrue(drained(self.q))
+        self.assertEqual((numbers(), loads), ([2], []))
+        # They fail: ours says it, and waits for its converter rather than sound like somebody else.
+        Theirs.fail = (401, {"message": "no"})
+        self.q.enqueue("3 0.5")
+        self.assertTrue(drained(self.q))
+        self.assertEqual((numbers(), loads, len(self.voice.rvc_converter.given) > 0), ([2, 3], [1], True))
 
     def test_changing_back_is_our_voice_from_the_next_line(self):
         self.voice.use("streamaudio")
