@@ -226,5 +226,33 @@ class TheQueue(unittest.TestCase):
         q.stop()
 
 
+class Volume(unittest.TestCase):
+    """How loud it is said: changed while it speaks, and never touching what was made."""
+
+    def test_it_is_heard_at_the_next_write_and_leaves_the_audio_alone(self):
+        written = []
+        voice = sa.Voice.__new__(sa.Voice)
+        voice.settings = {}
+        voice._acquire_stream = lambda rate, channels: types.SimpleNamespace(write=written.append, active=True)
+        voice._release_stream = lambda: None
+        audio = np.full(4, 10000, dtype=np.int16)
+        with voice._speaking_stream(RATE, 1) as st:
+            st.write(audio)
+            voice.volume = 0.5
+            st.write(audio)
+            voice.volume = 0
+            st.write(audio)
+            self.assertTrue(st.active)
+        self.assertEqual([int(w[0]) for w in written], [10000, 2500, 0])
+        self.assertEqual({w.dtype for w in written}, {np.dtype(np.int16)})
+        self.assertEqual(int(audio[0]), 10000)
+
+    def test_a_setting_that_is_no_number_is_full_volume(self):
+        voice = sa.Voice.__new__(sa.Voice)
+        for given, meant in (("loud", 1.0), (None, 1.0), (7, 1.0), (-1, 0.0), ("0.4", 0.4)):
+            voice.settings = {"volume": given}
+            self.assertEqual(voice.volume, meant)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

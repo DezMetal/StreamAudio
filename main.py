@@ -828,6 +828,24 @@ class SpeechQueue:
 
         return self.voice._convert(final_audio, self._say)
 
+class _AtVolume:
+    """The output stream, with what is written to it turned down to the voice's volume.
+    Asked at each write, so a change is heard within the sentence being said."""
+
+    def __init__(self, stream, voice):
+        self._stream, self._voice = stream, voice
+
+    def write(self, audio):
+        volume = self._voice.volume
+        if volume < 1:
+            # Squared: a share of loudness as it is heard, so half sounds like half.
+            audio = (np.asarray(audio) * volume ** 2).astype(np.int16)
+        return self._stream.write(audio)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 class Voice:
     def _say(self, text, level=None):
         _say(getattr(self, "console", None), getattr(self, "headless", False), text, level)
@@ -985,6 +1003,19 @@ class Voice:
                     self._tried.discard(at)
             except Exception as e:
                 logger.warning("A repeated line could not be recorded: %s", e)
+
+    @property
+    def volume(self):
+        """How loud everything this voice says is played, 0 to 1. Only the playing: a line kept,
+        handed over as bytes or reported to a mouth (on_level) is as it was made."""
+        try:
+            return max(0.0, min(1.0, float(getattr(self, 'settings', {}).get('volume', 1.0))))
+        except (TypeError, ValueError):
+            return 1.0
+
+    @volume.setter
+    def volume(self, value):
+        self.settings['volume'] = max(0.0, min(1.0, float(value)))
 
     @property
     def hosted(self):
@@ -1162,7 +1193,7 @@ class Voice:
         """
         st = self._acquire_stream(sample_rate, channels)
         try:
-            yield st
+            yield None if st is None else _AtVolume(st, self)
         finally:
             self._release_stream()
 
