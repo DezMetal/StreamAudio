@@ -20,14 +20,19 @@ its first word is a common one for delivery. "[1]", "[x]", "[a link](url)", "[la
 import re
 
 #: For a mind's standing prompt. The same whichever voice is on, so changing the voice
-#: does not change the prompt.
+#: does not change the prompt. It holds no sample line: with "[teasing] You came back.
+#: [whispers] I noticed." in it, a mind opened every reply with [teasing] and ended on a
+#: whisper (2026-12-29). For the same reason a host gives a mind its own past lines back
+#: through `plain`: what it sees itself do, it does again.
 FOR_THE_MIND = (
     "--- How it is said ---\n"
-    "My words can carry how I say them: a word or three in square brackets, in English, where my "
-    "delivery changes, before the words it is for. [teasing] You came back. [whispers] I noticed. "
-    "[laughs] Whatever comes naturally: a feeling, a manner, a sound I make. They are heard in my "
-    "voice, never read out and never seen, so I use them wherever how I say it matters, and not on "
-    "every line. They go only in what I say, never in a file, a call or a message I write.")
+    "My voice takes direction from me. A word or three in square brackets, in English, put right "
+    "before some words, is how those words are said: any feeling, manner or sound I can name. It is "
+    "heard, never read out and never seen. Whether to, and which, is mine each time. Most of what I "
+    "say needs none, because the words already carry it; one is worth it when how I say a thing "
+    "would tell them something the words do not. It comes from this moment, not from habit: no usual "
+    "one, no usual place for it, no flourish to finish on. My earlier lines are shown to me without "
+    "theirs. They go only in what I say, never in a file, a call or a message I write.")
 
 _BRACKETS = re.compile(r"\[([^\[\]\n=:`]{2,60})\](?![(:]|\s*\{)")
 _CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.S)

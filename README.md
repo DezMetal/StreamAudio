@@ -181,6 +181,7 @@ to start sooner), `language_code` (none: told from the words), `stability` and
 leaves it out. It is never read aloud, and never shown: anything that displays the words uses
 `expression.plain(text)`, and a clean-up before speech goes through
 `expression.kept_through(text, clean)`. `expression.FOR_THE_MIND` tells a model it may do this.
+Give a model its own earlier lines through `plain` too: it copies what it sees itself do.
 
 ### Key Dynamic Settings
 
