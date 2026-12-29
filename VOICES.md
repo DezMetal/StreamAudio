@@ -40,7 +40,8 @@ Nothing under `models/` is tracked by git. Add as many as you like.
 Because you supply the model, its licence is between you and whoever published
 it. StreamAudio's licence covers the engine only.
 
-Worth a glance before using a voice commercially:
+Worth a glance before using a voice commercially. Of two common English ones, `en_GB-cori` was trained on
+public domain recordings, and `en_US-hfc_female` on data licensed CC BY-NC-SA 4.0, which is not for paid work.
 
 - **The model licence.** Many published voices are permissive; some restrict
   commercial use or ask for credit to the trainer.

@@ -17,11 +17,11 @@ from random import choice, uniform, randint
 import json
 import os
 import logging
-# What makes speech on this computer. A host that ships only the hosted voice
-# (hosted_voice.py) may leave these out; then `Voice` says so if it is asked for ours.
+from types import SimpleNamespace
+# What our voice's changes of pitch and pace are made with. A host that ships only the
+# hosted voice (hosted_voice.py), or Piper apart, may leave these out.
 NOT_HERE = None
 try:
-    from piper import PiperVoice, SynthesisConfig
     from audiotsm import wsola
     from audiotsm.io.array import ArrayReader, ArrayWriter
     from scipy.signal import resample
@@ -57,6 +57,22 @@ from rvc_inference import RVC_ONNX_RATE, to_rate
 import expression
 import hosted_voice
 import stock_lines
+import piper_apart
+
+SynthesisConfig = SimpleNamespace       # Piper's own, once Piper is in this program
+
+
+def _load_piper(settings):
+    """Our voice: in this program, or beside it (piper_apart.py) where the host asks for that."""
+    global SynthesisConfig
+    if (settings.get('piper') or {}).get('apart'):
+        if not settings.get('model_path'):
+            raise RuntimeError("our own voice is not set up here")
+        return piper_apart.Apart(settings['model_path'], settings['config_path'])
+    if NOT_HERE:
+        raise RuntimeError("our own voice is not installed here (%s)" % NOT_HERE)
+    from piper import PiperVoice, SynthesisConfig
+    return PiperVoice.load(settings['model_path'], settings['config_path'])
 
 # --- HELPER FUNCTIONS ---
 def _update_settings(original, update):
@@ -894,9 +910,7 @@ class Voice:
         #: Our voice. None where it is not installed, which only ElevenLabs can do without.
         self.voice = None
         try:
-            if NOT_HERE:
-                raise RuntimeError("our own voice is not installed here (%s)" % NOT_HERE)
-            self.voice = PiperVoice.load(self.settings['model_path'], self.settings['config_path'])
+            self.voice = _load_piper(self.settings)
             self._say(f"[green]✔ Model loaded in {time.time() - start_time:.2f} seconds.[/green]")
         except Exception as e:
             if not self.hosted:

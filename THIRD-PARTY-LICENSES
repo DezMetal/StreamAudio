@@ -29,6 +29,17 @@ rich 14.3.3
     Source  : Documentation, https://rich.readthedocs.io/en/latest/
 
 
+GPL LICENSED, NOT PART OF STREAMAUDIO
+-------------------------------------
+
+piper-tts (installed separately)
+    Licence : GPL-3.0-or-later
+    Author  : The Home Assistant Authors
+    Source  : https://github.com/OHF-voice/piper1-gpl
+    Note    : A host that is not under the GPL runs it as a program of its
+              own: "piper": {"apart": true} (piper_apart.py).
+
+
 ------------------------------------------------------------------------
 
 Full licence texts are available from each project's source.
